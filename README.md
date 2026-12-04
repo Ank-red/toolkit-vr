@@ -1,22 +1,48 @@
-# machirun-vr-overlay
+# vr-overlay
 
-**Machirun シリーズ**（Machirun Beluga / Machirun Driver 等）共通の、SteamVR / OpenVR 腕時計型オーバーレイクレートです。
-Tauri や個別アプリの業務ロジックに依存しない純粋 Rust ライブラリとして設計されており、`Cargo.toml` の git 依存からそのまま組み込めます。
+SteamVR / OpenVR 向けの腕時計型オーバーレイクレートです。
+Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ライブラリとして設計されており、複数の VR コンパニオンアプリ（Machirun シリーズやその他ツール等）から共通利用できます。
 
 ## 主な機能
 
 - **腕時計チラ見ジェスチャー表示**: HMD の視線と手首パネルの法線角度・距離をヒステリシス付きで判定し、腕を顔に向けたときだけ自動で表示・タッチ有効化します（常時表示切替も対応）。
-- **反対の手による物理タッチ操作**: 反対側コントローラ先端のパネルローカル座標 `(u, v, depth)` からホバー・押し込み・デバウンス・離脱ラッチを判定し、触覚ハプティクスを返します。VRChat 側へのトリガー誤爆が起きません。
+- **反対の手による物理タッチ操作**: 反対側コントローラ先端のパネルローカル座標 `(u, v, depth)` からホバー・押し込み・デバウンス・離脱ラッチを判定し、触覚ハプティクスを返します。VR アプリ側へのトリガー誤爆が起きません。
 - **2 階層の競合回避システム**:
-  1. **Machirun シリーズ間（Beluga × Driver 等）**: `%LOCALAPPDATA%/machirun-vr-overlay/peers/` を介して複数アプリを自動検知し、同じ手に競合した場合はパネル上部にアプリ切替タブ（排他タブ表示 / 肘側スタック並列表示）を自動生成します。
+  1. **本クレート採用アプリ間**: `%LOCALAPPDATA%/vr-overlay/peers/` を介して複数アプリを自動検知し、同じ手に競合した場合はパネル上部にアプリ切替タブ（排他タブ表示 / 肘側スタック並列表示）を自動生成します。
   2. **外部オーバーレイ（VRCX-0 / XSOverlay / OVR Toolkit 等）**: パネル下部のワンタッチ切替バーから装着プリセット（左手首内側 / 左前腕・肘寄り / 左手甲 / 右手首内側）と XYZ 微調整を即座に切り替えられます。
+- **Noto Sans JP（WOFF2）同梱描画**: 純粋 Rust の WOFF2 デコーダ（`wuff`）＋ `fontdue` により、`assets/fonts/NotoSansJP-Medium.woff2` をバイナリへ省容量埋め込み＆初回起動時に 1 回だけ展開キャッシュします。フォント未配置・`default-features = false` の場合は OS フォント（Noto Sans JP 優先）へ自動フォールバックします。
 - **ゼロ CMake / 動的 OpenVR ロード**: `libloading` により実行時に `openvr_api.dll` または SteamVR 本体の `vrclient_x64.dll`（`openvrpaths.vrpath` から自動検出）を動的ロードするため、非 VR 環境でも起動クラッシュせず、ビルド時に CMake や C++ SDK も不要です。
 
 ## 組み込み例（`Cargo.toml`）
 
 ```toml
 [dependencies]
-machirun-vr-overlay = { git = "https://github.com/<owner>/machirun-vr-overlay.git" }
+vr-overlay = { git = "https://github.com/Ank-red/vr-overlay.git" }
+```
+
+同梱フォントを無効化して OS フォントのみ使う場合：
+
+```toml
+[dependencies]
+vr-overlay = { git = "https://github.com/Ank-red/vr-overlay.git", default-features = false }
+```
+
+## 同梱フォント（Noto Sans JP WOFF2）の生成手順
+
+`assets/fonts/NotoSansJP-Medium.woff2` を配置すると `build.rs` が自動検出して埋め込みます。
+Google Fonts 公式の ZIP から静的 Medium（`static/NotoSansJP-Medium.ttf`）を取り出し、Bun（`wawoff2`・WebAssembly 版）だけで WOFF2 変換できます（Python 不要）。
+
+```powershell
+# 1. Google Fonts から Noto Sans JP の ZIP を取得して展開
+Invoke-WebRequest `
+  -Uri "https://fonts.google.com/download?family=Noto%20Sans%20JP" `
+  -OutFile "$env:TEMP\Noto_Sans_JP.zip"
+Expand-Archive -Path "$env:TEMP\Noto_Sans_JP.zip" -DestinationPath "$env:TEMP\Noto_Sans_JP" -Force
+
+# 2. Bun + wawoff2 (WASM) で WOFF2 へ変換
+bunx -p wawoff2 woff2_compress.js `
+  "$env:TEMP\Noto_Sans_JP\static\NotoSansJP-Medium.ttf" `
+  "assets\fonts\NotoSansJP-Medium.woff2"
 ```
 
 ## SteamVR ランタイムの検出順
@@ -29,4 +55,5 @@ machirun-vr-overlay = { git = "https://github.com/<owner>/machirun-vr-overlay.gi
 
 ## ライセンス
 
-`GPL-3.0-only`
+- クレート本体: `GPL-3.0-only`
+- 同梱フォント（Noto Sans JP）: `SIL Open Font License 1.1`（[assets/fonts/OFL.txt](assets/fonts/OFL.txt)）

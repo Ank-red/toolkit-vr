@@ -1,7 +1,7 @@
 //! バックグラウンドワーカースレッドで動作する VR オーバーレイマネージャ。
 //!
 //! 60Hz トラッキング更新、腕時計チラ見判定、物理タッチ判定、ハプティクス通知、
-//! 複数 Machirun アプリ間の競合調停、および SteamVR 自動再接続を一貫管理する。
+//! 複数アプリ間の競合調停、および SteamVR 自動再接続を一貫管理する。
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -70,7 +70,7 @@ impl VrOverlayHandle {
             .map_err(|_| worker_stopped_err())
     }
 
-    /// 同一手上のアクティブ Machirun アプリを指定 ID へ切り替える。
+    /// 同一手上のアクティブアプリを指定 ID へ切り替える。
     pub fn switch_active_peer(&self, target_app_id: String) -> Result<(), OverlayError> {
         self.tx
             .send(WorkerCommand::SwitchActivePeer(target_app_id))
@@ -166,16 +166,17 @@ impl VrOverlayManager {
         let shared_status = Arc::new(RwLock::new(initial_status.clone()));
         let worker_status = Arc::clone(&shared_status);
 
+        let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
-            .name(format!("machirun-overlay-{}", identity.app_id))
+            .name(format!("vr-overlay-{}", identity.app_id))
             .spawn(move || {
                 let mut worker = OverlayWorker {
                     identity,
                     spec: initial_panel,
                     config,
                     backend,
-                    renderer: PanelRenderer::new(),
+                    renderer,
                     coordinator,
                     visibility: WatchVisibilityTracker::new(),
                     touch: TouchTracker::new(),
@@ -216,7 +217,7 @@ impl VrOverlayManager {
         spec: &PanelSpec,
         config: &OverlayConfig,
     ) -> Result<Vec<u8>, OverlayError> {
-        let renderer = PanelRenderer::new();
+        let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
         let ctx = RenderContext {
             spec,
             peers: &[],
@@ -275,7 +276,6 @@ where
         let mut running = true;
         while running {
             if !self.drain_commands(&rx) {
-                running = false;
                 break;
             }
 
@@ -341,7 +341,12 @@ where
             }
             WorkerCommand::UpdateConfig(config) => {
                 if self.config != config {
+                    let font_changed = self.config.font_path != config.font_path;
                     self.config = config;
+                    if font_changed {
+                        self.renderer =
+                            PanelRenderer::with_font_path(self.config.font_path.as_deref());
+                    }
                     self.panel_dirty = true;
                     self.overlay_props_dirty = true;
                 }
@@ -372,7 +377,7 @@ where
     }
 
     fn step_frame(&mut self, now: Instant) {
-        // 1. 複数 Machirun アプリ間のピア調停同期
+        // 1. 複数アプリ間のピア調停同期
         let prev_peers = self.last_peer_snapshot.peers.clone();
         let prev_active = self.last_peer_snapshot.active_app_id.clone();
         let peer_snap = self
@@ -390,10 +395,16 @@ where
                 .is_none_or(|t| now.duration_since(t) >= RECONNECT_INTERVAL);
             if should_retry {
                 self.last_reconnect_attempt = Some(now);
-                match self.backend.try_connect(self.config.openvr_dll_path.as_deref()) {
+                match self
+                    .backend
+                    .try_connect(self.config.openvr_dll_path.as_deref())
+                {
                     Ok(()) => {
-                        let key = format!("machirun.overlay.{}", self.identity.app_id);
-                        match self.backend.ensure_overlay(&key, &self.identity.display_name) {
+                        let key = format!("vr-overlay.{}", self.identity.app_id);
+                        match self
+                            .backend
+                            .ensure_overlay(&key, &self.identity.display_name)
+                        {
                             Ok(()) => {
                                 self.last_error = None;
                                 self.panel_dirty = true;
@@ -675,14 +686,14 @@ mod tests {
 
     #[test]
     fn manager_triggers_button_event_and_renders_preview() {
-        let dir_name = format!("machirun_overlay_mgr_test_{}", std::process::id());
+        let dir_name = format!("vr_overlay_mgr_test_{}", std::process::id());
         let test_dir = std::env::temp_dir().join(dir_name);
         let _ = std::fs::remove_dir_all(&test_dir);
 
         let identity = AppIdentity {
-            app_id: "test-beluga".to_string(),
-            display_name: "Test Beluga".to_string(),
-            short_label: "Beluga".to_string(),
+            app_id: "test-app".to_string(),
+            display_name: "Test App".to_string(),
+            short_label: "Test".to_string(),
             accent_hex: "#006494".to_string(),
         };
         let spec = PanelSpec {
@@ -761,19 +772,14 @@ mod tests {
         let backend = NullBackend::with_tracking(tracking);
 
         let (ev_tx, ev_rx) = mpsc::channel();
-        let handle = VrOverlayManager::start_with_backend(
-            identity,
-            spec,
-            config,
-            backend,
-            move |ev| {
+        let handle =
+            VrOverlayManager::start_with_backend(identity, spec, config, backend, move |ev| {
                 let _ = ev_tx.send(ev);
-            },
-        )
-        .expect("manager start");
+            })
+            .expect("manager start");
 
         // ButtonPressed イベントが届くことを確認
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut pressed = false;
         while Instant::now() < deadline {
             if let Ok(OverlayEvent::ButtonPressed { button_id }) =

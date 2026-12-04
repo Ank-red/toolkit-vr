@@ -102,11 +102,7 @@ impl Mat34 {
     /// 平行移動行列を生成する。
     pub const fn from_translation(x: f32, y: f32, z: f32) -> Self {
         Self {
-            m: [
-                [1.0, 0.0, 0.0, x],
-                [0.0, 1.0, 0.0, y],
-                [0.0, 0.0, 1.0, z],
-            ],
+            m: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]],
         }
     }
 
@@ -158,8 +154,8 @@ impl Mat34 {
     pub fn mul_mat(&self, rhs: &Self) -> Self {
         let mut out = [[0.0_f32; 4]; 3];
         for (r, out_row) in out.iter_mut().enumerate() {
-            for c in 0..3 {
-                out_row[c] = self.m[r][0] * rhs.m[0][c]
+            for (c, cell) in out_row.iter_mut().enumerate().take(3) {
+                *cell = self.m[r][0] * rhs.m[0][c]
                     + self.m[r][1] * rhs.m[1][c]
                     + self.m[r][2] * rhs.m[2][c];
             }

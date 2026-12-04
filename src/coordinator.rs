@@ -1,8 +1,8 @@
-//! Machirun ファミリー間の複数アプリ競合調停（ファイルベース共有レジストリ）。
+//! 複数アプリ間の競合調停（ファイルベース共有レジストリ）。
 //!
-//! `%LOCALAPPDATA%/machirun-vr-overlay/`（または指定ディレクトリ）配下に
+//! `%LOCALAPPDATA%/vr-overlay/`（または指定ディレクトリ）配下に
 //! 各アプリのハートビート JSON と手ごとのアクティブピア JSON を配置し、
-//! Beluga・Machirun Driver 等の同時起動を自動検知してタブ切替／並列表示を調停する。
+//! 複数ツールの同時起動を自動検知してタブ切替／並列表示を調停する。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ struct ActivePeerRecord {
 /// 同一手上のピア調停結果スナップショット。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinationSnapshot {
-    /// 同じ手に装着されている稼働中の Machirun ピア一覧（`app_id` 昇順）。
+    /// 同じ手に装着されている稼働中のピア一覧（`app_id` 昇順）。
     pub peers: Vec<PeerInfo>,
     /// 現在この手でアクティブになっているアプリ ID。
     pub active_app_id: Option<String>,
@@ -47,7 +47,7 @@ pub struct CoordinationSnapshot {
     pub stack_index: usize,
 }
 
-/// プロセス間で Machirun オーバーレイの競合を調停するコーディネータ。
+/// プロセス間で VR オーバーレイの競合を調停するコーディネータ。
 #[derive(Debug)]
 pub struct PeerCoordinator {
     root_dir: PathBuf,
@@ -222,13 +222,13 @@ fn resolve_root_dir(dir_override: Option<&str>) -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
         && !local_app_data.trim().is_empty()
     {
-        return PathBuf::from(local_app_data).join("machirun-vr-overlay");
+        return PathBuf::from(local_app_data).join("vr-overlay");
     }
 
     if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME")
         && !xdg_state.trim().is_empty()
     {
-        return PathBuf::from(xdg_state).join("machirun-vr-overlay");
+        return PathBuf::from(xdg_state).join("vr-overlay");
     }
 
     if let Ok(home) = std::env::var("HOME")
@@ -237,10 +237,10 @@ fn resolve_root_dir(dir_override: Option<&str>) -> PathBuf {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
-            .join("machirun-vr-overlay");
+            .join("vr-overlay");
     }
 
-    std::env::temp_dir().join("machirun-vr-overlay")
+    std::env::temp_dir().join("vr-overlay")
 }
 
 fn sanitize_app_id(raw: &str) -> String {
@@ -295,57 +295,51 @@ mod tests {
 
     #[test]
     fn two_peers_discover_switch_and_prune_stale() {
-        let dir_name = format!("machirun_overlay_coord_test_{}", std::process::id());
+        let dir_name = format!("vr_overlay_coord_test_{}", std::process::id());
         let dir = std::env::temp_dir().join(dir_name);
         let _ = fs::remove_dir_all(&dir);
         let dir_str = dir.to_string_lossy().to_string();
 
-        let mut beluga = PeerCoordinator::new(
-            test_identity("machirun-beluga", "Beluga"),
-            Some(&dir_str),
-        )
-        .expect("beluga coordinator init");
-        let mut driver = PeerCoordinator::new(
-            test_identity("machirun-driver", "Driver"),
-            Some(&dir_str),
-        )
-        .expect("driver coordinator init");
+        let id_a = test_identity("app-alpha", "Alpha");
+        let id_b = test_identity("app-beta", "Beta");
+        let mut peer_a = PeerCoordinator::new(id_a, Some(&dir_str)).expect("init");
+        let mut peer_b = PeerCoordinator::new(id_b, Some(&dir_str)).expect("init");
 
         let t0 = 100_000;
-        let _ = beluga.sync(MountPreset::LeftInnerWrist, t0);
-        let snap_d = driver.sync(MountPreset::LeftInnerWrist, t0);
-        let snap_b = beluga.sync(MountPreset::LeftInnerWrist, t0 + 10);
+        let _ = peer_a.sync(MountPreset::LeftInnerWrist, t0);
+        let snap_b = peer_b.sync(MountPreset::LeftInnerWrist, t0);
+        let snap_a = peer_a.sync(MountPreset::LeftInnerWrist, t0 + 10);
 
+        assert_eq!(snap_a.peers.len(), 2);
         assert_eq!(snap_b.peers.len(), 2);
-        assert_eq!(snap_d.peers.len(), 2);
-        assert_eq!(snap_b.active_app_id.as_deref(), Some("machirun-beluga"));
-        assert!(snap_b.is_active);
-        assert!(!snap_d.is_active);
+        assert_eq!(snap_a.active_app_id.as_deref(), Some("app-alpha"));
+        assert!(snap_a.is_active);
+        assert!(!snap_b.is_active);
 
-        // Driver へタブ切替
-        beluga
-            .set_active_peer(HandSide::Left, "machirun-driver", t0 + 50)
+        // Beta へタブ切替
+        peer_a
+            .set_active_peer(HandSide::Left, "app-beta", t0 + 50)
             .expect("switch active peer");
-        let snap_b2 = beluga.sync(MountPreset::LeftInnerWrist, t0 + 60);
-        let snap_d2 = driver.sync(MountPreset::LeftInnerWrist, t0 + 60);
-        assert!(!snap_b2.is_active);
-        assert!(snap_d2.is_active);
+        let snap_a2 = peer_a.sync(MountPreset::LeftInnerWrist, t0 + 60);
+        let snap_b2 = peer_b.sync(MountPreset::LeftInnerWrist, t0 + 60);
+        assert!(!snap_a2.is_active);
+        assert!(snap_b2.is_active);
 
-        // Driver を右手へ移すと左手競合が解消される
-        let snap_d_right = driver.sync(MountPreset::RightInnerWrist, t0 + 100);
-        let snap_b_alone = beluga.sync(MountPreset::LeftInnerWrist, t0 + 100);
-        assert_eq!(snap_d_right.peers.len(), 1);
-        assert_eq!(snap_b_alone.peers.len(), 1);
-        assert!(snap_b_alone.is_active);
+        // Beta を右手へ移すと左手競合が解消される
+        let snap_b_right = peer_b.sync(MountPreset::RightInnerWrist, t0 + 100);
+        let snap_a_alone = peer_a.sync(MountPreset::LeftInnerWrist, t0 + 100);
+        assert_eq!(snap_b_right.peers.len(), 1);
+        assert_eq!(snap_a_alone.peers.len(), 1);
+        assert!(snap_a_alone.is_active);
 
         // 古いピアが 5 秒超で自動削除されることを確認
-        let _ = driver.sync(MountPreset::LeftInnerWrist, t0 + 200);
+        let _ = peer_b.sync(MountPreset::LeftInnerWrist, t0 + 200);
         let expired_t = t0 + 200 + PEER_STALE_MS + 100;
-        let after_stale = beluga.sync(MountPreset::LeftInnerWrist, expired_t);
+        let after_stale = peer_a.sync(MountPreset::LeftInnerWrist, expired_t);
         assert_eq!(after_stale.peers.len(), 1);
 
-        drop(beluga);
-        drop(driver);
+        drop(peer_a);
+        drop(peer_b);
         let _ = fs::remove_dir_all(&dir);
     }
 }

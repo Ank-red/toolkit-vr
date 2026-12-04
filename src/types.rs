@@ -50,7 +50,7 @@ impl ColorRgba {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppIdentity {
-    /// 一意なアプリ ID（例: `"machirun-beluga"`, `"machirun-driver"`）。
+    /// 一意なアプリ ID（例: `"machirun-beluga"`, `"my-vr-tool"`）。
     pub app_id: String,
     /// パネルや通知に表示する正式名称。
     pub display_name: String,
@@ -216,7 +216,7 @@ impl MountPreset {
     }
 }
 
-/// 同一の手に複数の Machirun アプリが起動した際の競合調停モード。
+/// 同一の手に複数の対応アプリが起動した際の競合調停モード。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CoexistenceMode {
@@ -341,7 +341,7 @@ pub struct OverlayConfig {
     pub sort_order: u32,
     /// 装着プリセット。
     pub mount_preset: MountPreset,
-    /// 複数 Machirun アプリ共存モード。
+    /// 複数対応アプリの共存モード。
     pub coexistence_mode: CoexistenceMode,
     /// 装着位置・角度の微調整。
     pub custom_offset: CustomOffset,
@@ -349,6 +349,10 @@ pub struct OverlayConfig {
     pub watch_gesture: WatchGestureConfig,
     /// 物理タッチ判定設定。
     pub touch: TouchConfig,
+    /// 任意のフォントファイルパス（`.woff2` / `.woff` / `.ttf` / `.otf` / `.ttc`）。
+    /// 未指定時は同梱 Noto Sans JP WOFF2 または OS フォントを使用する。
+    #[serde(default)]
+    pub font_path: Option<String>,
     /// 任意の `openvr_api.dll` 明示パス（未指定時は自動検出）。
     pub openvr_dll_path: Option<String>,
     /// ピア調停ファイルの保存先オーバーライド（テスト・特殊環境用）。
@@ -368,6 +372,7 @@ impl Default for OverlayConfig {
             custom_offset: CustomOffset::default(),
             watch_gesture: WatchGestureConfig::default(),
             touch: TouchConfig::default(),
+            font_path: None,
             openvr_dll_path: None,
             peer_dir: None,
             extra_external_keys: Vec::new(),
@@ -375,7 +380,7 @@ impl Default for OverlayConfig {
     }
 }
 
-/// 共有レジストリ上で検出された Machirun ファミリーのピア情報。
+/// 共有レジストリ上で検出された対応アプリのピア情報。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerInfo {
@@ -413,7 +418,7 @@ pub struct OverlayRuntimeStatus {
     pub is_active_peer: bool,
     /// 現在のアクティブピア ID。
     pub active_peer_id: Option<String>,
-    /// 同一手上で検出されている Machirun ピア一覧。
+    /// 同一手上で検出されている対応ピア一覧。
     pub peers: Vec<PeerInfo>,
     /// `FindOverlay` で検出された外部オーバーレイ名一覧。
     pub external_conflicts: Vec<String>,
@@ -436,7 +441,7 @@ pub enum OverlayEvent {
         /// 押下されたボタン ID。
         button_id: String,
     },
-    /// 上部タブからアクティブな Machirun アプリが切り替えられた。
+    /// 上部タブからアクティブなアプリが切り替えられた。
     ActivePeerChanged {
         /// 新しいアクティブアプリ ID。
         active_app_id: String,

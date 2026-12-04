@@ -113,10 +113,8 @@ type TriggerHapticPulseFn = unsafe extern "system" fn(
     us_duration_micro_sec: u16,
 );
 
-type FindOverlayFn = unsafe extern "system" fn(
-    pch_overlay_key: *const c_char,
-    p_overlay_handle: *mut u64,
-) -> i32;
+type FindOverlayFn =
+    unsafe extern "system" fn(pch_overlay_key: *const c_char, p_overlay_handle: *mut u64) -> i32;
 type CreateOverlayFn = unsafe extern "system" fn(
     pch_overlay_key: *const c_char,
     pch_overlay_name: *const c_char,
@@ -455,7 +453,14 @@ impl OverlayBackend for OpenVrBackend {
             // SAFETY: 有効なオーバーレイハンドルを非表示にする。
             unsafe { (sess.overlay.hide)(sess.overlay_handle) }
         };
-        check_overlay_err(if visible { "ShowOverlay" } else { "HideOverlay" }, code)
+        check_overlay_err(
+            if visible {
+                "ShowOverlay"
+            } else {
+                "HideOverlay"
+            },
+            code,
+        )
     }
 
     fn upload_rgba_texture(
@@ -472,7 +477,9 @@ impl OverlayBackend for OpenVrBackend {
         }
         let expected_len = (width as usize) * (height as usize) * 4;
         if rgba.len() != expected_len {
-            return Err(OverlayError::Render("RGBA バッファ長が寸法と一致しません".into()));
+            return Err(OverlayError::Render(
+                "RGBA バッファ長が寸法と一致しません".into(),
+            ));
         }
         // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
         let code = unsafe {
@@ -595,8 +602,8 @@ fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayEr
 
 fn try_connect_via_openvr_api(path: &Path) -> Result<OpenVrSession, OverlayError> {
     // SAFETY: 動的ライブラリをロードし OpenVR C-API シンボルを解決する。
-    let lib = unsafe { Library::new(path) }
-        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    let lib =
+        unsafe { Library::new(path) }.map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
 
     let (init_fn, shutdown_fn, get_iface_fn) = unsafe {
         let init_sym = lib
@@ -664,8 +671,8 @@ fn try_connect_via_vrclient(path: &Path) -> Result<OpenVrSession, OverlayError> 
         ));
     }
     // SAFETY: SteamVR ランタイムの vrclient ライブラリをロードしファクトリを取得する。
-    let lib = unsafe { Library::new(path) }
-        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    let lib =
+        unsafe { Library::new(path) }.map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
 
     let factory_fn: VrClientCoreFactoryFn = unsafe {
         let sym = lib
@@ -811,10 +818,8 @@ where
                         load_fn_slot::<DestroyOverlayFn>(table, slots.destroy_overlay)?;
                     let set_alpha =
                         load_fn_slot::<SetOverlayAlphaFn>(table, slots.set_overlay_alpha)?;
-                    let set_sort_order = load_fn_slot::<SetOverlaySortOrderFn>(
-                        table,
-                        slots.set_overlay_sort_order,
-                    )?;
+                    let set_sort_order =
+                        load_fn_slot::<SetOverlaySortOrderFn>(table, slots.set_overlay_sort_order)?;
                     let set_width = load_fn_slot::<SetOverlayWidthInMetersFn>(
                         table,
                         slots.set_overlay_width_in_meters,
@@ -954,7 +959,11 @@ fn openvr_paths_registry_file() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let local = std::env::var("LOCALAPPDATA").ok()?;
-        Some(PathBuf::from(local).join("openvr").join("openvrpaths.vrpath"))
+        Some(
+            PathBuf::from(local)
+                .join("openvr")
+                .join("openvrpaths.vrpath"),
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {

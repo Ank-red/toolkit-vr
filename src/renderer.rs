@@ -1,10 +1,12 @@
 //! ソフトウェア RGBA パネル描画エンジンと PNG プレビューエンコーダ。
 //!
-//! OS 組み込みの日本語システムフォントを `fontdue` で動的ロードして描画し、
-//! フォントが見つからない最小環境でも組み込み 5x7 ASCII ビットマップで安全に動作する。
+//! 同梱の Noto Sans JP（WOFF2）を `wuff` で実行時展開して `fontdue` で描画する。
+//! 同梱フォント無効時や未配置時は OS フォント（Noto Sans JP 優先）へフォールバックし、
+//! フォントが見つからない最小環境でも安全に動作する。
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use fontdue::{Font, FontSettings};
 
@@ -20,18 +22,18 @@ pub const PANEL_WIDTH: u32 = 512;
 pub const PANEL_HEIGHT: u32 = 640;
 
 /// 内部ターゲット ID: ピア切替タブのプレフィックス。
-pub const TARGET_PEER_PREFIX: &str = "__machirun_peer:";
+pub const TARGET_PEER_PREFIX: &str = "__vr_overlay_peer:";
 /// 内部ターゲット ID: 共存モード（タブ切替 / 並列表示）のトグル。
-pub const TARGET_MODE_TOGGLE: &str = "__machirun_mode_toggle";
+pub const TARGET_MODE_TOGGLE: &str = "__vr_overlay_mode_toggle";
 /// 内部ターゲット ID: 装着プリセットのワンタッチ循環切替。
-pub const TARGET_MOUNT_CYCLE: &str = "__machirun_mount_cycle";
+pub const TARGET_MOUNT_CYCLE: &str = "__vr_overlay_mount_cycle";
 
 /// 描画フレームの入力コンテキスト。
 #[derive(Debug, Clone)]
 pub struct RenderContext<'a> {
     /// ホストアプリから渡されたパネル定義。
     pub spec: &'a PanelSpec,
-    /// 同一手上に検出されている Machirun ピア一覧。
+    /// 同一手上に検出されているピア一覧。
     pub peers: &'a [PeerInfo],
     /// 現在アクティブなピア ID。
     pub active_peer_id: Option<&'a str>,
@@ -62,9 +64,18 @@ pub struct RenderedPanel {
     pub targets: Vec<TouchTarget>,
 }
 
+/// プロセス全体で共有するデフォルトフォントキャッシュ（WOFF2 展開・パースを 1 回に限定）。
+static DEFAULT_FONT: OnceLock<Option<Font>> = OnceLock::new();
+
+/// 同梱フォント（Noto Sans JP WOFF2 等）がバイナリへ埋め込まれているかを返す。
+pub const fn has_bundled_font() -> bool {
+    cfg!(vr_overlay_has_bundled_font)
+}
+
 /// パネル描画器。
 pub struct PanelRenderer {
-    font: Option<Font>,
+    default_font: Option<&'static Font>,
+    custom_font: Option<Font>,
 }
 
 impl Default for PanelRenderer {
@@ -74,11 +85,26 @@ impl Default for PanelRenderer {
 }
 
 impl PanelRenderer {
-    /// システムの日本語対応フォントを探して描画器を初期化する。
+    /// デフォルトフォント（同梱 Noto Sans JP WOFF2 優先）で描画器を初期化する。
     pub fn new() -> Self {
+        Self::with_font_path(None)
+    }
+
+    /// 任意のカスタムフォントファイル（`.woff2` / `.ttf` / `.otf` 等）を指定して初期化する。
+    pub fn with_font_path(font_path: Option<&str>) -> Self {
+        let custom_font = font_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| load_font_file(Path::new(p)));
         Self {
-            font: load_system_font(),
+            default_font: DEFAULT_FONT.get_or_init(load_default_font).as_ref(),
+            custom_font,
         }
+    }
+
+    /// 現在有効なフォント参照を返す。
+    fn active_font(&self) -> Option<&Font> {
+        self.custom_font.as_ref().or(self.default_font)
     }
 
     /// 現在の状態から 512x640 RGBA パネルとタッチ領域テーブルを生成する。
@@ -103,7 +129,7 @@ impl PanelRenderer {
 
         let mut cursor_y: i32 = 22;
 
-        // 1. 同一手に複数 Machirun ピアがある場合は上部アプリ切替タブバーを表示
+        // 1. 同一手に複数ピアがある場合は上部アプリ切替タブバーを表示
         if ctx.peers.len() >= 2 {
             self.draw_peer_tab_bar(&mut canvas, ctx, cursor_y, &mut targets);
             cursor_y += 54;
@@ -281,13 +307,7 @@ impl PanelRenderer {
     }
 
     /// タイトル・サブタイトル・外部競合インジケータを描画する。
-    fn draw_header(
-        &self,
-        canvas: &mut Canvas,
-        ctx: &RenderContext<'_>,
-        accent: ColorRgba,
-        y: i32,
-    ) {
+    fn draw_header(&self, canvas: &mut Canvas, ctx: &RenderContext<'_>, accent: ColorRgba, y: i32) {
         canvas.fill_rounded_rect(24, y + 4, 6, 52, 3, accent);
         let max_title_w = if ctx.external_conflicts.is_empty() {
             448.0
@@ -568,7 +588,7 @@ impl PanelRenderer {
         max_width: f32,
         color: ColorRgba,
     ) {
-        if let Some(font) = &self.font {
+        if let Some(font) = self.active_font() {
             draw_text_fontdue(canvas, font, text, x, y, px, max_width, color);
         } else {
             let scale = (px / 9.0).round().max(1.0) as i32;
@@ -617,14 +637,84 @@ fn button_style_color(style: ButtonStyle, accent: ColorRgba) -> ColorRgba {
 fn mix_color(a: ColorRgba, b: ColorRgba, t: f32, alpha: u8) -> ColorRgba {
     let k = t.clamp(0.0, 1.0);
     let blend = |c1: u8, c2: u8| -> u8 {
-        ((c1 as f32) * (1.0 - k) + (c2 as f32) * k).round().clamp(0.0, 255.0) as u8
+        ((c1 as f32) * (1.0 - k) + (c2 as f32) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8
     };
     ColorRgba::rgba(blend(a.r, b.r), blend(a.g, b.g), blend(a.b, b.b), alpha)
 }
 
-/// OS 標準の日本語対応システムフォントを検索してロードする。
+/// 同梱フォント（WOFF2 優先）または OS フォントを読み込む。
+fn load_default_font() -> Option<Font> {
+    #[cfg(vr_overlay_has_bundled_font)]
+    {
+        const BUNDLED_BYTES: &[u8] = include_bytes!(env!("VR_OVERLAY_BUNDLED_FONT_PATH"));
+        if let Some(font) = decode_and_parse_font(BUNDLED_BYTES) {
+            return Some(font);
+        }
+    }
+    load_system_font()
+}
+
+/// フォントファイルを読み込み、WOFF2 / WOFF1 の場合は展開してパースする。
+fn load_font_file(path: &Path) -> Option<Font> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    decode_and_parse_font(&bytes)
+}
+
+/// WOFF2 / WOFF1 / TTF / OTF / TTC の生バイト列を `fontdue::Font` へ変換する。
+fn decode_and_parse_font(raw: &[u8]) -> Option<Font> {
+    let decoded: Vec<u8>;
+    let sfnt_bytes: &[u8] = if raw.starts_with(b"wOF2") {
+        decoded = wuff::decompress_woff2(raw).ok()?;
+        &decoded
+    } else if raw.starts_with(b"wOFF") {
+        decoded = wuff::decompress_woff1(raw).ok()?;
+        &decoded
+    } else {
+        raw
+    };
+    Font::from_bytes(sfnt_bytes, FontSettings::default()).ok()
+}
+
+/// OS 標準・ユーザーインストール済みの日本語フォント（Noto Sans JP 優先）を探索する。
 fn load_system_font() -> Option<Font> {
-    let candidates: &[&str] = &[
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    let noto_names = [
+        "NotoSansJP-Medium.woff2",
+        "NotoSansJP-Medium.ttf",
+        "NotoSansJP-Regular.ttf",
+        "NotoSansJP-VF.ttf",
+        "NotoSansJP-VariableFont_wght.ttf",
+        "NotoSansJP[wght].ttf",
+        "NotoSansJP-Medium.otf",
+        "NotoSansJP-Regular.otf",
+        "NotoSansCJKjp-Medium.otf",
+        "NotoSansCJKjp-Regular.otf",
+    ];
+
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        let user_fonts = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts");
+        for name in noto_names {
+            candidates.push(user_fonts.join(name));
+        }
+    }
+
+    let win_fonts = Path::new(r"C:\Windows\Fonts");
+    for name in noto_names {
+        candidates.push(win_fonts.join(name));
+    }
+
+    let fallback_paths = [
         // Windows 日本語ゴシック系
         r"C:\Windows\Fonts\YuGothM.ttc",
         r"C:\Windows\Fonts\YuGothB.ttc",
@@ -633,22 +723,22 @@ fn load_system_font() -> Option<Font> {
         r"C:\Windows\Fonts\msgothic.ttc",
         r"C:\Windows\Fonts\segoeui.ttf",
         // Linux / SteamOS 日本語・汎用フォント
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansJP-Medium.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         // macOS
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/Helvetica.ttc",
     ];
+    for path in fallback_paths {
+        candidates.push(PathBuf::from(path));
+    }
 
     for path in candidates {
-        if !Path::new(path).exists() {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(path)
-            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
-        {
+        if let Some(font) = load_font_file(&path) {
             return Some(font);
         }
     }
@@ -879,7 +969,7 @@ mod tests {
 
     fn sample_spec() -> PanelSpec {
         PanelSpec {
-            title: "Machirun Beluga".to_string(),
+            title: "VR Overlay Demo".to_string(),
             subtitle: "20261205_0100".to_string(),
             accent_hex: "#006494".to_string(),
             badges: vec![
@@ -922,9 +1012,9 @@ mod tests {
         let spec = sample_spec();
         let peers = vec![
             PeerInfo {
-                app_id: "machirun-beluga".to_string(),
-                display_name: "Machirun Beluga".to_string(),
-                short_label: "Beluga".to_string(),
+                app_id: "app-alpha".to_string(),
+                display_name: "Alpha App".to_string(),
+                short_label: "Alpha".to_string(),
                 accent_hex: "#006494".to_string(),
                 hand: HandSide::Left,
                 mount_preset: MountPreset::LeftInnerWrist,
@@ -932,9 +1022,9 @@ mod tests {
                 updated_at_ms: 1,
             },
             PeerInfo {
-                app_id: "machirun-driver".to_string(),
-                display_name: "Machirun Driver".to_string(),
-                short_label: "Driver".to_string(),
+                app_id: "app-beta".to_string(),
+                display_name: "Beta App".to_string(),
+                short_label: "Beta".to_string(),
                 accent_hex: "#15803d".to_string(),
                 hand: HandSide::Left,
                 mount_preset: MountPreset::LeftInnerWrist,
@@ -946,7 +1036,7 @@ mod tests {
         let ctx = RenderContext {
             spec: &spec,
             peers: &peers,
-            active_peer_id: Some("machirun-beluga"),
+            active_peer_id: Some("app-alpha"),
             mount_preset: MountPreset::LeftInnerWrist,
             coexistence_mode: CoexistenceMode::ExclusiveTab,
             external_conflicts: &[],
@@ -960,10 +1050,21 @@ mod tests {
         assert!(panel.targets.iter().any(|t| t.id == "record_point"));
         assert!(panel.targets.iter().any(|t| t.id == TARGET_MOUNT_CYCLE));
         assert!(panel.targets.iter().any(|t| t.id == TARGET_MODE_TOGGLE));
-        let driver_tab = format!("{TARGET_PEER_PREFIX}machirun-driver");
-        assert!(panel.targets.iter().any(|t| t.id == driver_tab));
+        let beta_tab = format!("{TARGET_PEER_PREFIX}app-beta");
+        assert!(panel.targets.iter().any(|t| t.id == beta_tab));
 
         let png = renderer.encode_png(&panel).expect("png encode");
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn bundled_font_decodes_japanese_when_embedded() {
+        if has_bundled_font() {
+            let renderer = PanelRenderer::new();
+            let font = renderer.active_font().expect("bundled font must decode");
+            let (metrics, bitmap) = font.rasterize('町', 24.0);
+            assert!(metrics.width > 0 && metrics.height > 0);
+            assert!(!bitmap.is_empty());
+        }
     }
 }
