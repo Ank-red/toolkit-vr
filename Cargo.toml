@@ -1,0 +1,15 @@
+[package]
+name = "machirun-vr-overlay"
+version = "0.1.0"
+edition = "2024"
+authors = ["ANKRED"]
+license = "GPL-3.0-only"
+description = "Machirun シリーズ共通の SteamVR / OpenVR 腕時計型オーバーレイクレート（物理タッチ・腕時計ジェスチャー・複数アプリ競合回避対応）"
+
+[dependencies]
+fontdue = "0.9"
+libloading = "0.8"
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

@@ -1,0 +1,305 @@
+//! 腕時計チラ見ジェスチャー判定および物理タッチ状態機械。
+
+use std::time::{Duration, Instant};
+
+use crate::math::{Mat34, PanelLocalPoint, angle_between_deg};
+use crate::types::{TouchConfig, WatchGestureConfig};
+
+/// 腕時計を見るジェスチャーによる表示・非表示をヒステリシス付きで管理する。
+#[derive(Debug, Clone, Default)]
+pub struct WatchVisibilityTracker {
+    visible: bool,
+}
+
+impl WatchVisibilityTracker {
+    /// 新しいトラッカーを生成する（初期状態は非表示）。
+    pub const fn new() -> Self {
+        Self { visible: false }
+    }
+
+    /// 現在の可視状態を返す。
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// 状態を強制的に非表示へリセットする（コントローラロスト時等）。
+    pub fn reset(&mut self) {
+        self.visible = false;
+    }
+
+    /// HMD とパネルのワールド姿勢から可視状態を更新し、最新の可視状態を返す。
+    pub fn update(
+        &mut self,
+        hmd_world: &Mat34,
+        panel_world: &Mat34,
+        cfg: &WatchGestureConfig,
+    ) -> bool {
+        if !cfg.enabled {
+            self.visible = true;
+            return true;
+        }
+
+        let hmd_pos = hmd_world.position();
+        let panel_pos = panel_world.position();
+        let to_hmd = hmd_pos - panel_pos;
+        let to_panel = panel_pos - hmd_pos;
+        let dist = to_hmd.length();
+
+        let normal_angle = angle_between_deg(panel_world.normal_pos_z(), to_hmd);
+        let gaze_angle = angle_between_deg(hmd_world.forward_neg_z(), to_panel);
+
+        if self.visible {
+            let too_close = dist < cfg.min_distance_m * 0.7;
+            let too_far = dist > cfg.max_distance_m * 1.15;
+            let turned_away = normal_angle > cfg.hide_normal_angle_deg;
+            let looked_away = gaze_angle > cfg.hide_gaze_angle_deg;
+            if too_close || too_far || turned_away || looked_away {
+                self.visible = false;
+            }
+        } else {
+            let in_range = dist >= cfg.min_distance_m && dist <= cfg.max_distance_m;
+            let facing_user = normal_angle <= cfg.show_normal_angle_deg;
+            let looking_at = gaze_angle <= cfg.show_gaze_angle_deg;
+            if in_range && facing_user && looking_at {
+                self.visible = true;
+            }
+        }
+
+        self.visible
+    }
+}
+
+/// パネル上のタッチ可能矩形領域（正規化 UV 座標）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TouchTarget {
+    /// ターゲット識別子（ユーザーボタン ID または内部システム ID）。
+    pub id: String,
+    /// 左端 U (0.0..=1.0)。
+    pub u_min: f32,
+    /// 右端 U (0.0..=1.0)。
+    pub u_max: f32,
+    /// 上端 V (0.0..=1.0)。
+    pub v_min: f32,
+    /// 下端 V (0.0..=1.0)。
+    pub v_max: f32,
+    /// 操作を受け付けるか。
+    pub enabled: bool,
+}
+
+impl TouchTarget {
+    /// UV 座標が矩形内に含まれるかを返す。
+    pub fn contains(&self, u: f32, v: f32) -> bool {
+        u >= self.u_min && u <= self.u_max && v >= self.v_min && v <= self.v_max
+    }
+}
+
+/// 1 フレームのタッチ判定結果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TouchUpdate {
+    /// 現在ホバー中のターゲット ID。
+    pub hovered_id: Option<String>,
+    /// このフレームで押下発火したターゲット ID。
+    pub triggered_id: Option<String>,
+    /// ホバー／押下中のカーソル UV 位置。
+    pub cursor_uv: Option<(f32, f32)>,
+    /// 現在パネル面に押し込み中かどうか。
+    pub cursor_pressing: bool,
+}
+
+/// 反対側コントローラ先端による物理タッチ状態機械。
+#[derive(Debug, Clone, Default)]
+pub struct TouchTracker {
+    latched: bool,
+    last_trigger: Option<Instant>,
+}
+
+impl TouchTracker {
+    /// 新しいタッチトラッカーを生成する。
+    pub const fn new() -> Self {
+        Self {
+            latched: false,
+            last_trigger: None,
+        }
+    }
+
+    /// 押下ラッチをリセットする。
+    pub fn reset(&mut self) {
+        self.latched = false;
+    }
+
+    /// 指先ローカル座標とターゲット一覧からホバー・押下を判定する。
+    pub fn update(
+        &mut self,
+        point: Option<PanelLocalPoint>,
+        targets: &[TouchTarget],
+        cfg: &TouchConfig,
+        panel_visible: bool,
+        now: Instant,
+    ) -> TouchUpdate {
+        if !panel_visible {
+            self.latched = false;
+            return TouchUpdate::default();
+        }
+        let Some(pt) = point else {
+            self.latched = false;
+            return TouchUpdate::default();
+        };
+
+        let inside_panel = (0.0..=1.0).contains(&pt.u) && (0.0..=1.0).contains(&pt.v);
+        if !inside_panel || pt.depth_m > cfg.release_depth_m {
+            self.latched = false;
+        }
+
+        let in_hover_depth = pt.depth_m >= -0.025 && pt.depth_m <= cfg.hover_depth_m;
+        if !inside_panel || !in_hover_depth {
+            return TouchUpdate::default();
+        }
+
+        let hovered_id = targets
+            .iter()
+            .find(|t| t.enabled && t.contains(pt.u, pt.v))
+            .map(|t| t.id.clone());
+
+        let is_pressing = pt.depth_m >= -0.02 && pt.depth_m <= cfg.press_depth_m;
+        let debounce = Duration::from_millis(cfg.debounce_ms);
+        let debounce_ok = self
+            .last_trigger
+            .is_none_or(|prev| now.duration_since(prev) >= debounce);
+
+        let mut triggered_id = None;
+        if is_pressing
+            && !self.latched
+            && debounce_ok
+            && let Some(ref hit_id) = hovered_id
+        {
+            self.latched = true;
+            self.last_trigger = Some(now);
+            triggered_id = Some(hit_id.clone());
+        }
+
+        TouchUpdate {
+            hovered_id,
+            triggered_id,
+            cursor_uv: Some((pt.u, pt.v)),
+            cursor_pressing: is_pressing,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+
+    #[test]
+    fn watch_gesture_hysteresis_behaves_properly() {
+        let cfg = WatchGestureConfig::default();
+        let mut tracker = WatchVisibilityTracker::new();
+
+        // HMD: 原点で -Z 方向を見ている
+        let hmd = Mat34::identity();
+        // パネル: 前方 0.40m で +Z（HMD 側）を向いている
+        let facing = Mat34::from_translation(0.0, 0.0, -0.40);
+        assert!(tracker.update(&hmd, &facing, &cfg));
+
+        // 60 度傾けても hide しきい値 (65 度) 未満なので維持される
+        let pos = Vec3::new(0.0, 0.0, -0.40);
+        let tilted_60 = Mat34::from_translation_euler_deg(pos, 60.0, 0.0, 0.0);
+        assert!(tracker.update(&hmd, &tilted_60, &cfg));
+
+        // 75 度傾けると非表示になる
+        let tilted_75 = Mat34::from_translation_euler_deg(pos, 75.0, 0.0, 0.0);
+        assert!(!tracker.update(&hmd, &tilted_75, &cfg));
+
+        // 60 度に戻しても show しきい値 (55 度) を超えているためまだ非表示
+        assert!(!tracker.update(&hmd, &tilted_60, &cfg));
+
+        // 正面に戻すと再表示される
+        assert!(tracker.update(&hmd, &facing, &cfg));
+    }
+
+    #[test]
+    fn touch_press_respects_latch_and_debounce() {
+        let cfg = TouchConfig::default();
+        let mut tracker = TouchTracker::new();
+        let targets = vec![TouchTarget {
+            id: "record".to_string(),
+            u_min: 0.1,
+            u_max: 0.9,
+            v_min: 0.2,
+            v_max: 0.5,
+            enabled: true,
+        }];
+        let t0 = Instant::now();
+
+        // ホバーのみ（3cm 手前）
+        let hover = tracker.update(
+            Some(PanelLocalPoint {
+                u: 0.5,
+                v: 0.35,
+                depth_m: 0.03,
+            }),
+            &targets,
+            &cfg,
+            true,
+            t0,
+        );
+        assert_eq!(hover.hovered_id.as_deref(), Some("record"));
+        assert!(hover.triggered_id.is_none());
+
+        // 押し込み（0.8cm 手前）→ 発火
+        let press1 = tracker.update(
+            Some(PanelLocalPoint {
+                u: 0.5,
+                v: 0.35,
+                depth_m: 0.008,
+            }),
+            &targets,
+            &cfg,
+            true,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(press1.triggered_id.as_deref(), Some("record"));
+
+        // 押し込み継続中はラッチにより二重発火しない
+        let hold = tracker.update(
+            Some(PanelLocalPoint {
+                u: 0.5,
+                v: 0.35,
+                depth_m: 0.005,
+            }),
+            &targets,
+            &cfg,
+            true,
+            t0 + Duration::from_millis(600),
+        );
+        assert!(hold.triggered_id.is_none());
+
+        // 3cm まで離脱してラッチ解除
+        let _ = tracker.update(
+            Some(PanelLocalPoint {
+                u: 0.5,
+                v: 0.35,
+                depth_m: 0.035,
+            }),
+            &targets,
+            &cfg,
+            true,
+            t0 + Duration::from_millis(700),
+        );
+
+        // 再押下（デバウンス経過済み）→ 再発火
+        let press2 = tracker.update(
+            Some(PanelLocalPoint {
+                u: 0.5,
+                v: 0.35,
+                depth_m: 0.008,
+            }),
+            &targets,
+            &cfg,
+            true,
+            t0 + Duration::from_millis(750),
+        );
+        assert_eq!(press2.triggered_id.as_deref(), Some("record"));
+    }
+}
