@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "プレリリースとして公開する"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG_NAME="${REF_NAME}"
+          else
+            TAG_NAME="$(git describe --tags --abbrev=0)"
+          fi
+
+          IS_PRE="$(bunx github:Ank-red/toolkit-dev#v1.0.0-pre.4 release-notes --check-prerelease "${TAG_NAME}")"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PRERELEASE}" = "true" ]; then
+            IS_PRE="true"
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          bunx github:Ank-red/toolkit-dev#v1.0.0-pre.4 release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
+          if [ ! -s "${NOTES_FILE}" ]; then
+            echo "Release ${TAG_NAME}" > "${NOTES_FILE}"
+          fi
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            if [ "${IS_PRE}" = "true" ]; then
+              gh release edit "${TAG_NAME}" --title "${TAG_NAME}" --notes-file "${NOTES_FILE}" --prerelease
+            else
+              gh release edit "${TAG_NAME}" --title "${TAG_NAME}" --notes-file "${NOTES_FILE}" --prerelease=false
+            fi
+          else
+            if [ "${IS_PRE}" = "true" ]; then
+              gh release create "${TAG_NAME}" --title "${TAG_NAME}" --notes-file "${NOTES_FILE}" --prerelease
+            else
+              gh release create "${TAG_NAME}" --title "${TAG_NAME}" --notes-file "${NOTES_FILE}"
+            fi
+          fi
