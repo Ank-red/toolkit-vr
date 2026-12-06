@@ -1,6 +1,6 @@
 [package]
 name = "vr-overlay"
-version = "1.0.0-pre.1"
+version = "1.0.0-pre.2"
 edition = "2024"
 authors = ["ANKRED"]
 license = "GPL-3.0-only"
