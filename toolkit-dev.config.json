@@ -1,0 +1,8 @@
+{
+  "release": {
+    "changelogFile": "README/CHANGELOG.md"
+  },
+  "changelog": {
+    "outputFile": "README/CHANGELOG.md"
+  }
+}

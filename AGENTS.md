@@ -2,15 +2,15 @@
 
 ## 1. 共通規約の参照（作業開始前に必読）
 
-本リポジトリでは、ワークスペース先頭の共通フォルダ `docs`（並列パス `../docs/`）の以下ルールを適用する。
+本リポジトリでは、共通管理リポジトリ `ankred-handler-one`（並列パス `../ankred-handler-one/`）の以下ルールを適用する。
 ※個別ルールと競合する場合は、本ファイルおよび本リポジトリ内の仕様書を優先する。
 
-- 行動・運用ルール: [`../docs/AGENTS.md`](../docs/AGENTS.md)
-- 共通コーディング規約: [`../docs/standards/common.md`](../docs/standards/common.md)
+- 行動・運用ルール: [`../ankred-handler-one/COMMON_AGENTS.md`](../ankred-handler-one/COMMON_AGENTS.md)
+- 共通コーディング規約: [`../ankred-handler-one/standards/common.md`](../ankred-handler-one/standards/common.md)
 - 適用スタック規約:
-  - [`../docs/standards/stack-rust-tauri.md`](../docs/standards/stack-rust-tauri.md)（1. Rust 共通規約）
+  - [`../ankred-handler-one/standards/stack-rust-tauri.md`](../ankred-handler-one/standards/stack-rust-tauri.md)（1. Rust 共通規約）
 
-※単体リポジトリのみを開いており `../docs/` が存在しない場合は、本ファイルと [`README/CODING_STANDARDS.md`](./README/CODING_STANDARDS.md) に従って作業すること。
+※単体リポジトリのみを開いており `../ankred-handler-one/` が存在しない場合は、本ファイルと [`README/CODING_STANDARDS.md`](./README/CODING_STANDARDS.md) に従って作業すること。
 
 ## 2. プロジェクト概要・固有ドキュメント
 

@@ -53,6 +53,18 @@ bunx -p wawoff2 woff2_compress.js `
 4. システム `PATH` 上の `openvr_api.dll`
 5. SteamVR ランタイムの `%LOCALAPPDATA%\openvr\openvrpaths.vrpath` に記載された `vrclient_x64.dll`（`openvr_api.dll` の同梱なしで動作）
 
+## リリース・更新履歴管理（`@ankred/toolkit-dev` 隣接実行）
+
+Pure Rust クレートのため `package.json` は持たず、[`toolkit-dev.config.json`](./toolkit-dev.config.json) を配置した上で並列リポジトリ `../toolkit-dev` から直接実行します：
+
+```bash
+bun run ../toolkit-dev/tools/changelog.ts --cwd .
+bun run ../toolkit-dev/tools/release.ts pre --dry-run
+bun run ../toolkit-dev/tools/context.ts --cwd .
+```
+
+- [更新履歴 (`README/CHANGELOG.md`)](./README/CHANGELOG.md)
+
 ## ライセンス
 
 - クレート本体: `GPL-3.0-only`
