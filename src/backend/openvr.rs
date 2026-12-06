@@ -572,38 +572,100 @@ fn extract_valid_pose(poses: &[TrackedDevicePose], idx: usize) -> Option<Mat34> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateKind {
+    OpenVrApi,
+    VrClient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeCandidate {
+    path: PathBuf,
+    kind: CandidateKind,
+    require_exists: bool,
+}
+
+/// Windows では DLL 同階層の依存 DLL を解決できるよう検索フラグ付きでロードする。
+#[cfg(target_os = "windows")]
+unsafe fn load_dynamic_library(path: &Path) -> Result<Library, libloading::Error> {
+    use libloading::os::windows::Library as WinLibrary;
+
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+
+    let has_dir = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
+    if has_dir {
+        if path.is_absolute()
+            && let Ok(lib) = unsafe {
+                WinLibrary::load_with_flags(
+                    path,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            }
+        {
+            return Ok(Library::from(lib));
+        }
+        if let Ok(lib) = unsafe { WinLibrary::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH) }
+        {
+            return Ok(Library::from(lib));
+        }
+    }
+
+    unsafe { Library::new(path) }
+}
+
+/// 非 Windows 環境では標準の動的ライブラリロードを行う。
+#[cfg(not(target_os = "windows"))]
+unsafe fn load_dynamic_library(path: &Path) -> Result<Library, libloading::Error> {
+    unsafe { Library::new(path) }
+}
+
 /// `openvr_api.dll` または SteamVR の `vrclient_x64.dll` へ動的接続する。
 fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayError> {
-    let mut errors = Vec::new();
+    let mut first_init_err: Option<OverlayError> = None;
+    let mut load_errors = Vec::new();
 
-    // 1. openvr_api.dll / libopenvr_api.so を優先探索
-    for candidate in openvr_api_candidates(dll_override) {
-        match try_connect_via_openvr_api(&candidate) {
+    for candidate in build_runtime_candidates(dll_override) {
+        if candidate.require_exists && !candidate.path.is_file() {
+            continue;
+        }
+        let res = match candidate.kind {
+            CandidateKind::OpenVrApi => try_connect_via_openvr_api(&candidate.path),
+            CandidateKind::VrClient => try_connect_via_vrclient(&candidate.path),
+        };
+        match res {
             Ok(session) => return Ok(session),
-            Err(e) => errors.push(format!("{}: {e}", candidate.display())),
+            Err(err @ OverlayError::OpenVrInit { .. }) => {
+                if first_init_err.is_none() {
+                    first_init_err = Some(err);
+                }
+            }
+            Err(e) => load_errors.push(format!("{}: {e}", candidate.path.display())),
         }
     }
 
-    // 2. フォールバック: SteamVR インストール済みの vrclient_x64.dll を直接ロード
-    for candidate in vrclient_candidates() {
-        match try_connect_via_vrclient(&candidate) {
-            Ok(session) => return Ok(session),
-            Err(e) => errors.push(format!("{}: {e}", candidate.display())),
-        }
+    if let Some(init_err) = first_init_err {
+        return Err(init_err);
     }
 
-    let detail = if errors.is_empty() {
-        "SteamVR ランタイムまたは openvr_api.dll が見つかりません".to_string()
+    let detail = if load_errors.is_empty() {
+        "SteamVR ランタイムまたは openvr_api.dll が見つかりません（openvrpaths.vrpath / SteamLibrary を探索済み）"
+            .to_string()
     } else {
-        errors.into_iter().take(2).collect::<Vec<_>>().join(" / ")
+        load_errors
+            .into_iter()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" / ")
     };
     Err(OverlayError::RuntimeNotFound(detail))
 }
 
 fn try_connect_via_openvr_api(path: &Path) -> Result<OpenVrSession, OverlayError> {
     // SAFETY: 動的ライブラリをロードし OpenVR C-API シンボルを解決する。
-    let lib =
-        unsafe { Library::new(path) }.map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    let lib = unsafe { load_dynamic_library(path) }
+        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
 
     let (init_fn, shutdown_fn, get_iface_fn) = unsafe {
         let init_sym = lib
@@ -671,8 +733,8 @@ fn try_connect_via_vrclient(path: &Path) -> Result<OpenVrSession, OverlayError> 
         ));
     }
     // SAFETY: SteamVR ランタイムの vrclient ライブラリをロードしファクトリを取得する。
-    let lib =
-        unsafe { Library::new(path) }.map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    let lib = unsafe { load_dynamic_library(path) }
+        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
 
     let factory_fn: VrClientCoreFactoryFn = unsafe {
         let sym = lib
@@ -876,57 +938,233 @@ unsafe fn load_fn_slot<T: Copy>(
     Ok(unsafe { std::mem::transmute_copy(&raw) })
 }
 
-fn openvr_api_candidates(dll_override: Option<&str>) -> Vec<PathBuf> {
-    let mut list = Vec::new();
+fn build_runtime_candidates(dll_override: Option<&str>) -> Vec<RuntimeCandidate> {
+    let mut candidates = Vec::new();
+
+    // 1. 明示指定（引数 / 環境変数）
     if let Some(p) = dll_override {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            list.push(PathBuf::from(trimmed));
-        }
+        candidates.extend(classify_override_candidates(p));
     }
-    if let Ok(env_path) = std::env::var("OPENVR_API_PATH")
-        && !env_path.trim().is_empty()
-    {
-        list.push(PathBuf::from(env_path.trim()));
+    if let Ok(env_path) = std::env::var("OPENVR_API_PATH") {
+        candidates.extend(classify_override_candidates(&env_path));
     }
 
+    // 2. 実行ファイルと同階層の openvr_api.dll / libopenvr_api.so
     #[cfg(target_os = "windows")]
-    let lib_name = "openvr_api.dll";
+    let api_lib_name = "openvr_api.dll";
     #[cfg(not(target_os = "windows"))]
-    let lib_name = "libopenvr_api.so";
+    let api_lib_name = "libopenvr_api.so";
 
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let beside = dir.join(lib_name);
+        let beside = dir.join(api_lib_name);
         if beside.is_file() {
-            list.push(beside);
+            candidates.push(RuntimeCandidate {
+                path: beside,
+                kind: CandidateKind::OpenVrApi,
+                require_exists: true,
+            });
         }
     }
-    list.push(PathBuf::from(lib_name));
-    list
+
+    // 3. openvrpaths.vrpath / Steam レジストリ / libraryfolders.vdf / フォールバックから検出したランタイム
+    for root in discover_runtime_roots() {
+        candidates.extend(runtime_root_candidates(&root, true));
+    }
+
+    // 4. システム PATH 上の openvr_api.dll / libopenvr_api.so
+    candidates.push(RuntimeCandidate {
+        path: PathBuf::from(api_lib_name),
+        kind: CandidateKind::OpenVrApi,
+        require_exists: false,
+    });
+
+    candidates
+}
+
+fn classify_override_candidates(raw: &str) -> Vec<RuntimeCandidate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_dir() {
+        return runtime_root_candidates(&path, false);
+    }
+    let is_vrclient = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("vrclient"));
+    vec![RuntimeCandidate {
+        path,
+        kind: if is_vrclient {
+            CandidateKind::VrClient
+        } else {
+            CandidateKind::OpenVrApi
+        },
+        require_exists: false,
+    }]
+}
+
+fn runtime_root_candidates(root: &Path, require_exists: bool) -> Vec<RuntimeCandidate> {
+    #[cfg(target_os = "windows")]
+    let (bin_sub, vrclient_name, api_name) = ("win64", "vrclient_x64.dll", "openvr_api.dll");
+    #[cfg(not(target_os = "windows"))]
+    let (bin_sub, vrclient_name, api_name) = ("linux64", "vrclient.so", "libopenvr_api.so");
+
+    let bin_dir = root.join("bin").join(bin_sub);
+    vec![
+        RuntimeCandidate {
+            path: bin_dir.join(vrclient_name),
+            kind: CandidateKind::VrClient,
+            require_exists,
+        },
+        RuntimeCandidate {
+            path: bin_dir.join(api_name),
+            kind: CandidateKind::OpenVrApi,
+            require_exists,
+        },
+    ]
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenVrPathsFile {
     #[serde(default)]
-    runtime: Vec<String>,
+    runtime: Option<Vec<String>>,
 }
 
-fn vrclient_candidates() -> Vec<PathBuf> {
+fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    #[cfg(target_os = "windows")]
+    let exists = list.iter().any(|p| {
+        p.to_string_lossy()
+            .eq_ignore_ascii_case(&candidate.to_string_lossy())
+    });
+    #[cfg(not(target_os = "windows"))]
+    let exists = list.iter().any(|p| p == &candidate);
+
+    if !exists {
+        list.push(candidate);
+    }
+}
+
+fn normalize_runtime_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        Some(PathBuf::from(trimmed))
+    } else if stripped.ends_with(':') {
+        Some(PathBuf::from(format!("{stripped}\\")))
+    } else {
+        Some(PathBuf::from(stripped))
+    }
+}
+
+/// `openvrpaths.vrpath`（JSON）から `runtime` 配列を抽出する（UTF-8 BOM / `null` 許容）。
+fn parse_openvr_paths_json(raw: &str) -> Vec<PathBuf> {
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let Ok(parsed) = serde_json::from_str::<OpenVrPathsFile>(cleaned) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for dir in parsed.runtime.unwrap_or_default() {
+        if let Some(path) = normalize_runtime_dir(&dir) {
+            push_unique_path(&mut roots, path);
+        }
+    }
+    roots
+}
+
+/// Steam の `libraryfolders.vdf` から `"path"` エントリを抽出する。
+fn parse_steam_library_folders_vdf(raw: &str) -> Vec<PathBuf> {
+    let mut libraries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let tokens = extract_vdf_quoted_strings(trimmed);
+        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("path") {
+            let unescaped = tokens[1].replace("\\\\", "\\");
+            if let Some(path) = normalize_runtime_dir(&unescaped) {
+                push_unique_path(&mut libraries, path);
+            }
+        }
+    }
+    libraries
+}
+
+fn extract_vdf_quoted_strings(line: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut value = String::new();
+            while let Some(inner) = chars.next() {
+                if inner == '\\'
+                    && let Some(&next) = chars.peek()
+                {
+                    if next == '"' {
+                        value.push('"');
+                        let _ = chars.next();
+                        continue;
+                    }
+                    if next == '\\' {
+                        value.push('\\');
+                        value.push('\\');
+                        let _ = chars.next();
+                        continue;
+                    }
+                }
+                if inner == '"' {
+                    break;
+                }
+                value.push(inner);
+            }
+            result.push(value);
+        }
+    }
+    result
+}
+
+fn discover_runtime_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
 
-    if let Some(vrpath_file) = openvr_paths_registry_file()
-        && let Ok(raw) = fs::read_to_string(vrpath_file)
-        && let Ok(parsed) = serde_json::from_str::<OpenVrPathsFile>(&raw)
-    {
-        for dir in parsed.runtime {
-            if !dir.trim().is_empty() {
-                roots.push(PathBuf::from(dir));
+    // 1. 最優先: openvrpaths.vrpath の runtime 配列
+    for vrpath_file in openvr_paths_registry_files() {
+        if let Ok(raw) = fs::read_to_string(vrpath_file) {
+            for dir in parse_openvr_paths_json(&raw) {
+                push_unique_path(&mut roots, dir);
             }
         }
     }
 
+    // 2. フォールバック: Steam インストール先および libraryfolders.vdf 配下の SteamVR
+    for steam_root in discover_steam_install_roots() {
+        push_unique_path(
+            &mut roots,
+            steam_root.join("steamapps").join("common").join("SteamVR"),
+        );
+        for vdf_rel in [
+            Path::new("steamapps").join("libraryfolders.vdf"),
+            Path::new("config").join("libraryfolders.vdf"),
+        ] {
+            let vdf_path = steam_root.join(vdf_rel);
+            if let Ok(raw) = fs::read_to_string(vdf_path) {
+                for lib_root in parse_steam_library_folders_vdf(&raw) {
+                    push_unique_path(
+                        &mut roots,
+                        lib_root.join("steamapps").join("common").join("SteamVR"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. 既定インストール先の静的フォールバック
     #[cfg(target_os = "windows")]
     {
         for fallback in [
@@ -935,46 +1173,163 @@ fn vrclient_candidates() -> Vec<PathBuf> {
             r"D:\SteamLibrary\steamapps\common\SteamVR",
             r"E:\SteamLibrary\steamapps\common\SteamVR",
         ] {
-            let p = PathBuf::from(fallback);
-            if !roots.contains(&p) {
-                roots.push(p);
-            }
+            push_unique_path(&mut roots, PathBuf::from(fallback));
         }
-        roots
-            .into_iter()
-            .map(|r| r.join("bin").join("win64").join("vrclient_x64.dll"))
-            .collect()
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        roots
-            .into_iter()
-            .map(|r| r.join("bin").join("linux64").join("vrclient.so"))
-            .collect()
-    }
+    roots
 }
 
-fn openvr_paths_registry_file() -> Option<PathBuf> {
+fn openvr_paths_registry_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        let local = std::env::var("LOCALAPPDATA").ok()?;
-        Some(
-            PathBuf::from(local)
-                .join("openvr")
-                .join("openvrpaths.vrpath"),
-        )
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            files.push(
+                PathBuf::from(local)
+                    .join("openvr")
+                    .join("openvrpaths.vrpath"),
+            );
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let home = std::env::var("HOME").ok()?;
-        Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("openvr")
-                .join("openvrpaths.vrpath"),
-        )
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            push_unique_path(
+                &mut files,
+                PathBuf::from(xdg).join("openvr").join("openvrpaths.vrpath"),
+            );
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            push_unique_path(
+                &mut files,
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("openvr")
+                    .join("openvrpaths.vrpath"),
+            );
+        }
     }
+    files
+}
+
+fn discover_steam_install_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        const HKEY_CURRENT_USER: usize = 0x8000_0001;
+        const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+
+        let reg_queries = [
+            (
+                HKEY_CURRENT_USER as *mut c_void,
+                r"Software\Valve\Steam",
+                "SteamPath",
+            ),
+            (
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                r"SOFTWARE\WOW6432Node\Valve\Steam",
+                "InstallPath",
+            ),
+            (
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                r"SOFTWARE\Valve\Steam",
+                "InstallPath",
+            ),
+        ];
+        for (hkey, subkey, value) in reg_queries {
+            if let Some(raw) = read_registry_sz(hkey, subkey, value)
+                && let Some(path) = normalize_runtime_dir(&raw)
+            {
+                push_unique_path(&mut roots, path);
+            }
+        }
+        for fallback in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
+            push_unique_path(&mut roots, PathBuf::from(fallback));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            let home_path = PathBuf::from(home);
+            push_unique_path(
+                &mut roots,
+                home_path.join(".local").join("share").join("Steam"),
+            );
+            push_unique_path(&mut roots, home_path.join(".steam").join("steam"));
+            push_unique_path(&mut roots, home_path.join(".steam").join("root"));
+        }
+    }
+    roots
+}
+
+#[cfg(target_os = "windows")]
+fn read_registry_sz(hkey: *mut c_void, subkey: &str, value: &str) -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const ERROR_SUCCESS: i32 = 0;
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cb_data: u32 = 0;
+
+    // SAFETY: 出力バッファ長のみを問い合わせる読み取り専用レジストリ参照。
+    let status = unsafe {
+        RegGetValueW(
+            hkey,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut cb_data,
+        )
+    };
+    if status != ERROR_SUCCESS || cb_data == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (cb_data as usize).div_ceil(2) + 1];
+    let mut byte_len = (buf.len() * 2) as u32;
+    // SAFETY: 十分なサイズの UTF-16 バッファを渡してレジストリ文字列を取得する。
+    let status = unsafe {
+        RegGetValueW(
+            hkey,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let decoded = String::from_utf16_lossy(&buf[..end]);
+    (!decoded.trim().is_empty()).then_some(decoded)
 }
 
 fn describe_init_error(code: i32) -> String {
@@ -996,5 +1351,62 @@ mod tests {
         assert_eq!(std::mem::size_of::<HmdMatrix34>(), 48);
         assert_eq!(std::mem::size_of::<HmdVector3>(), 12);
         assert_eq!(std::mem::size_of::<TrackedDevicePose>(), 80);
+    }
+
+    #[test]
+    fn parse_openvr_paths_json_handles_bom_null_and_dedup() {
+        let bom_json = "\u{feff}{\"runtime\":[\"F:\\\\SteamLibrary\\\\steamapps\\\\common\\\\SteamVR\\\\\",\"F:\\\\SteamLibrary\\\\steamapps\\\\common\\\\SteamVR\",\"  \"]}";
+        let roots = parse_openvr_paths_json(bom_json);
+        assert_eq!(
+            roots,
+            vec![PathBuf::from(r"F:\SteamLibrary\steamapps\common\SteamVR")]
+        );
+
+        assert!(parse_openvr_paths_json(r#"{"runtime": null}"#).is_empty());
+        assert!(parse_openvr_paths_json(r#"{}"#).is_empty());
+    }
+
+    #[test]
+    fn parse_steam_library_folders_vdf_extracts_escaped_paths() {
+        let vdf = r#"
+"libraryfolders"
+{
+    // comment
+    "0"
+    {
+        "path"      "C:\\Program Files (x86)\\Steam"
+        "label"     ""
+    }
+    "1"
+    {
+        "path"      "F:\\Games\\SteamLibrary\\"
+    }
+    "2"
+    {
+        "path"      "F:\\Games\\SteamLibrary"
+    }
+}
+"#;
+        let libs = parse_steam_library_folders_vdf(vdf);
+        assert_eq!(
+            libs,
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"F:\Games\SteamLibrary"),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_override_candidates_distinguishes_vrclient_and_openvr_api() {
+        let vr = classify_override_candidates(r"D:\SteamVR\bin\win64\vrclient_x64.dll");
+        assert_eq!(vr.len(), 1);
+        assert_eq!(vr[0].kind, CandidateKind::VrClient);
+
+        let api = classify_override_candidates(r"D:\SteamVR\bin\win64\openvr_api.dll");
+        assert_eq!(api.len(), 1);
+        assert_eq!(api[0].kind, CandidateKind::OpenVrApi);
+
+        assert!(classify_override_candidates("   ").is_empty());
     }
 }
