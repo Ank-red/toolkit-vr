@@ -169,7 +169,7 @@ impl VrOverlayManager {
         let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
-            .name(format!("vr-overlay-{}", identity.app_id))
+            .name(format!("toolkit-vr-{}", identity.app_id))
             .spawn(move || {
                 let mut worker = OverlayWorker {
                     identity,
@@ -400,7 +400,7 @@ where
                     .try_connect(self.config.openvr_dll_path.as_deref())
                 {
                     Ok(()) => {
-                        let key = format!("vr-overlay.{}", self.identity.app_id);
+                        let key = format!("toolkit-vr.{}", self.identity.app_id);
                         match self
                             .backend
                             .ensure_overlay(&key, &self.identity.display_name)
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn manager_triggers_button_event_and_renders_preview() {
-        let dir_name = format!("vr_overlay_mgr_test_{}", std::process::id());
+        let dir_name = format!("toolkit_vr_mgr_test_{}", std::process::id());
         let test_dir = std::env::temp_dir().join(dir_name);
         let _ = std::fs::remove_dir_all(&test_dir);
 

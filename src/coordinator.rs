@@ -1,6 +1,6 @@
 //! 複数アプリ間の競合調停（ファイルベース共有レジストリ）。
 //!
-//! `%LOCALAPPDATA%/vr-overlay/`（または指定ディレクトリ）配下に
+//! `%LOCALAPPDATA%/toolkit-vr/`（または指定ディレクトリ）配下に
 //! 各アプリのハートビート JSON と手ごとのアクティブピア JSON を配置し、
 //! 複数ツールの同時起動を自動検知してタブ切替／並列表示を調停する。
 
@@ -222,13 +222,13 @@ fn resolve_root_dir(dir_override: Option<&str>) -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
         && !local_app_data.trim().is_empty()
     {
-        return PathBuf::from(local_app_data).join("vr-overlay");
+        return PathBuf::from(local_app_data).join("toolkit-vr");
     }
 
     if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME")
         && !xdg_state.trim().is_empty()
     {
-        return PathBuf::from(xdg_state).join("vr-overlay");
+        return PathBuf::from(xdg_state).join("toolkit-vr");
     }
 
     if let Ok(home) = std::env::var("HOME")
@@ -237,10 +237,10 @@ fn resolve_root_dir(dir_override: Option<&str>) -> PathBuf {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
-            .join("vr-overlay");
+            .join("toolkit-vr");
     }
 
-    std::env::temp_dir().join("vr-overlay")
+    std::env::temp_dir().join("toolkit-vr")
 }
 
 fn sanitize_app_id(raw: &str) -> String {
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn two_peers_discover_switch_and_prune_stale() {
-        let dir_name = format!("vr_overlay_coord_test_{}", std::process::id());
+        let dir_name = format!("toolkit_vr_coord_test_{}", std::process::id());
         let dir = std::env::temp_dir().join(dir_name);
         let _ = fs::remove_dir_all(&dir);
         let dir_str = dir.to_string_lossy().to_string();

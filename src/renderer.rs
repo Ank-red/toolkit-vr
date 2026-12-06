@@ -22,11 +22,11 @@ pub const PANEL_WIDTH: u32 = 512;
 pub const PANEL_HEIGHT: u32 = 640;
 
 /// 内部ターゲット ID: ピア切替タブのプレフィックス。
-pub const TARGET_PEER_PREFIX: &str = "__vr_overlay_peer:";
+pub const TARGET_PEER_PREFIX: &str = "__toolkit_vr_peer:";
 /// 内部ターゲット ID: 共存モード（タブ切替 / 並列表示）のトグル。
-pub const TARGET_MODE_TOGGLE: &str = "__vr_overlay_mode_toggle";
+pub const TARGET_MODE_TOGGLE: &str = "__toolkit_vr_mode_toggle";
 /// 内部ターゲット ID: 装着プリセットのワンタッチ循環切替。
-pub const TARGET_MOUNT_CYCLE: &str = "__vr_overlay_mount_cycle";
+pub const TARGET_MOUNT_CYCLE: &str = "__toolkit_vr_mount_cycle";
 
 /// 描画フレームの入力コンテキスト。
 #[derive(Debug, Clone)]
@@ -69,7 +69,7 @@ static DEFAULT_FONT: OnceLock<Option<Font>> = OnceLock::new();
 
 /// 同梱フォント（Noto Sans JP WOFF2 等）がバイナリへ埋め込まれているかを返す。
 pub const fn has_bundled_font() -> bool {
-    cfg!(vr_overlay_has_bundled_font)
+    cfg!(toolkit_vr_has_bundled_font)
 }
 
 /// パネル描画器。
@@ -646,9 +646,9 @@ fn mix_color(a: ColorRgba, b: ColorRgba, t: f32, alpha: u8) -> ColorRgba {
 
 /// 同梱フォント（WOFF2 優先）または OS フォントを読み込む。
 fn load_default_font() -> Option<Font> {
-    #[cfg(vr_overlay_has_bundled_font)]
+    #[cfg(toolkit_vr_has_bundled_font)]
     {
-        const BUNDLED_BYTES: &[u8] = include_bytes!(env!("VR_OVERLAY_BUNDLED_FONT_PATH"));
+        const BUNDLED_BYTES: &[u8] = include_bytes!(env!("TOOLKIT_VR_BUNDLED_FONT_PATH"));
         if let Some(font) = decode_and_parse_font(BUNDLED_BYTES) {
             return Some(font);
         }

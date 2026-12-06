@@ -1,4 +1,4 @@
-# vr-overlay
+# toolkit-vr
 
 SteamVR / OpenVR 向けの腕時計型オーバーレイクレートです。
 Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ライブラリとして設計されており、複数の VR コンパニオンアプリ（Machirun シリーズやその他ツール等）から共通利用できます。
@@ -8,7 +8,7 @@ Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ラ�
 - **腕時計チラ見ジェスチャー表示**: HMD の視線と手首パネルの法線角度・距離をヒステリシス付きで判定し、腕を顔に向けたときだけ自動で表示・タッチ有効化します（常時表示切替も対応）。
 - **反対の手による物理タッチ操作**: 反対側コントローラ先端のパネルローカル座標 `(u, v, depth)` からホバー・押し込み・デバウンス・離脱ラッチを判定し、触覚ハプティクスを返します。VR アプリ側へのトリガー誤爆が起きません。
 - **2 階層の競合回避システム**:
-  1. **本クレート採用アプリ間**: `%LOCALAPPDATA%/vr-overlay/peers/` を介して複数アプリを自動検知し、同じ手に競合した場合はパネル上部にアプリ切替タブ（排他タブ表示 / 肘側スタック並列表示）を自動生成します。
+  1. **本クレート採用アプリ間**: `%LOCALAPPDATA%/toolkit-vr/peers/` を介して複数アプリを自動検知し、同じ手に競合した場合はパネル上部にアプリ切替タブ（排他タブ表示 / 肘側スタック並列表示）を自動生成します。
   2. **外部オーバーレイ（VRCX-0 / XSOverlay / OVR Toolkit 等）**: パネル下部のワンタッチ切替バーから装着プリセット（左手首内側 / 左前腕・肘寄り / 左手甲 / 右手首内側）と XYZ 微調整を即座に切り替えられます。
 - **Noto Sans JP（WOFF2）同梱描画**: 純粋 Rust の WOFF2 デコーダ（`wuff`）＋ `fontdue` により、`assets/fonts/NotoSansJP-Medium.woff2` をバイナリへ省容量埋め込み＆初回起動時に 1 回だけ展開キャッシュします。フォント未配置・`default-features = false` の場合は OS フォント（Noto Sans JP 優先）へ自動フォールバックします。
 - **ゼロ CMake / 動的 OpenVR ロード**: `libloading` により実行時に `openvr_api.dll` または SteamVR 本体の `vrclient_x64.dll`（`openvrpaths.vrpath` から自動検出）を動的ロードするため、非 VR 環境でも起動クラッシュせず、ビルド時に CMake や C++ SDK も不要です。
@@ -17,14 +17,14 @@ Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ラ�
 
 ```toml
 [dependencies]
-vr-overlay = { git = "https://github.com/Ank-red/vr-overlay.git" }
+toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git" }
 ```
 
 同梱フォントを無効化して OS フォントのみ使う場合：
 
 ```toml
 [dependencies]
-vr-overlay = { git = "https://github.com/Ank-red/vr-overlay.git", default-features = false }
+toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git", default-features = false }
 ```
 
 ## 同梱フォント（Noto Sans JP WOFF2）の生成手順

@@ -1,4 +1,4 @@
-# vr-overlay 固有コーディング規約
+# toolkit-vr 固有コーディング規約
 
 本プロジェクト（SteamVR / OpenVR 腕時計型オーバーレイ Pure Rust クレート）に固有の設計・FFI・リソース管理ルールを定めます。
 
@@ -11,14 +11,14 @@
 
 ---
 
-## 1. ディレクトリ構成と責務（vr-overlay 固有）
+## 1. ディレクトリ構成と責務（toolkit-vr 固有）
 
-- `build.rs`: `bundled-font` feature 有効時に `assets/fonts/NotoSansJP-*.woff2`（または `.ttf`）を自動検出し、`vr_overlay_has_bundled_font` cfg フラグとパス環境変数を設定する。
+- `build.rs`: `bundled-font` feature 有効時に `assets/fonts/NotoSansJP-*.woff2`（または `.ttf`）を自動検出し、`toolkit_vr_has_bundled_font` cfg フラグとパス環境変数を設定する。
 - `assets/fonts/`: 同梱フォントおよびライセンスファイル（`OFL.txt`）。
 - `src/`:
   - `backend/`: OpenVR ABI 構造体・`libloading` 動的ロード・SteamVR ランタイム検出（`openvrpaths.vrpath` 含む）。
   - `math` / `gesture`: 座標変換・腕時計チラ見ジェスチャー（ヒステリシス判定）・反対手コントローラ物理タッチ判定（デバウンス・ラッチ）。
-  - `coordinator`: `%LOCALAPPDATA%/vr-overlay/peers/` を介した複数アプリ間の競合検知とタブ／スタック切替調整。
+  - `coordinator`: `%LOCALAPPDATA%/toolkit-vr/peers/` を介した複数アプリ間の競合検知とタブ／スタック切替調整。
   - `renderer`: `wuff`（WOFF2 デコード）＋ `fontdue` による純粋 Rust テクスチャ描画と OS フォントフォールバック。
   - `manager`: オーバーレイライフサイクル・入力イベント配信の統合管理。
 

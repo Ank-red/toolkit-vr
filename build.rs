@@ -13,7 +13,7 @@ const BUNDLED_CANDIDATES: &[&str] = &[
 ];
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(vr_overlay_has_bundled_font)");
+    println!("cargo::rustc-check-cfg=cfg(toolkit_vr_has_bundled_font)");
     println!("cargo::rerun-if-changed=assets/fonts");
 
     for rel in BUNDLED_CANDIDATES {
@@ -33,8 +33,8 @@ fn main() {
         let abs = root.join(rel);
         if abs.is_file() && abs.metadata().is_ok_and(|m| m.len() > 0) {
             let font_path = abs.display();
-            println!("cargo::rustc-cfg=vr_overlay_has_bundled_font");
-            println!("cargo::rustc-env=VR_OVERLAY_BUNDLED_FONT_PATH={font_path}");
+            println!("cargo::rustc-cfg=toolkit_vr_has_bundled_font");
+            println!("cargo::rustc-env=TOOLKIT_VR_BUNDLED_FONT_PATH={font_path}");
             break;
         }
     }

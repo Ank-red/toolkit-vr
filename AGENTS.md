@@ -1,4 +1,4 @@
-# AGENTS.md — vr-overlay
+# AGENTS.md — toolkit-vr
 
 ## 1. 共通規約の参照（作業開始前に必読）
 
@@ -14,7 +14,7 @@
 
 ## 2. プロジェクト概要・固有ドキュメント
 
-**vr-overlay** は、SteamVR / OpenVR 向けの腕時計型オーバーレイを提供する純粋 Rust ライブラリクレート（物理タッチ・腕時計ジェスチャー・複数アプリ競合回避対応）。
+**toolkit-vr** は、SteamVR / OpenVR 向けの腕時計型オーバーレイを提供する純粋 Rust ライブラリクレート（物理タッチ・腕時計ジェスチャー・複数アプリ競合回避対応）。
 
 - 機能概要・組み込み手順: [`README.md`](./README.md)
 - 固有コーディング規約: [`README/CODING_STANDARDS.md`](./README/CODING_STANDARDS.md)

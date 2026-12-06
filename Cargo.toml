@@ -1,10 +1,10 @@
 [package]
-name = "vr-overlay"
-version = "1.0.0-pre.2"
+name = "toolkit-vr"
+version = "1.0.0-pre.3"
 edition = "2024"
 authors = ["ANKRED"]
 license = "GPL-3.0-only"
-repository = "https://github.com/Ank-red/vr-overlay"
+repository = "https://github.com/Ank-red/toolkit-vr"
 description = "SteamVR / OpenVR 向け腕時計型オーバーレイクレート（物理タッチ・腕時計ジェスチャー・複数アプリ競合回避対応）"
 
 [features]
