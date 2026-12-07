@@ -1,5 +1,15 @@
 # 更新履歴
 
+## [1.0.0-pre.5] - 2026-12-07
+
+### 🐛 修正
+
+- 非 ASCII 16 進カラー文字列のパニック防止、診断ログパス検証・10MB 超無関係ファイル破壊防止、`NaN`/`±Infinity` 防御、タッチ操作中の自動退避ワープ抑止、ボタン縦オーバーフロー解消・省略記号 `…` 付与、およびワーカースレッド RAII `running` 解除ガードを実装 ([`6fab717`](https://github.com/Ank-red/toolkit-vr/commit/6fab717))
+
+### 🛠️ 変更・改善
+
+- CI を Ubuntu / Windows マトリクス化（`--no-default-features` 検証追加）し、`prime` マージ時の自動プレリリース公開とドキュメント構成（`README/DEVELOPMENT.md`・`README/img/overview.svg`）を整備 ([`6fab717`](https://github.com/Ank-red/toolkit-vr/commit/6fab717))
+
 ## [1.0.0-pre.4] - 2026-12-07
 
 ### ✨ 追加
