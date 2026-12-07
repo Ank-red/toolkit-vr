@@ -39,14 +39,23 @@ const INVALID_DEVICE_INDEX: u32 = 0xFFFF_FFFF;
 /// 無効なオーバーレイハンドル (`k_ulOverlayHandleInvalid`)。
 const INVALID_OVERLAY_HANDLE: u64 = 0;
 
+/// `VROverlayInputMethod::VROverlayInputMethod_None`（レーザーマウス入力を受け付けない）。
+const VR_OVERLAY_INPUT_METHOD_NONE: i32 = 0;
+
 /// 外部オーバーレイ自動検知の既知キー表 `(key, display_name)`。
 const KNOWN_EXTERNAL_KEYS: &[(&str, &str)] = &[
     ("vrcx.overlay", "VRCX"),
     ("VRCX", "VRCX"),
     ("vrcx-0", "VRCX-0"),
     ("vrcx.wrist", "VRCX"),
+    ("VRCX.Wrist", "VRCX"),
+    ("VRCX.Overlay", "VRCX"),
+    ("xiexe.xsoverlay.wrist", "XSOverlay"),
+    ("xiexe.xsoverlay", "XSOverlay"),
     ("xsoverlay.wrist", "XSOverlay"),
     ("XSOverlay", "XSOverlay"),
+    ("OVRToolkit.Wrist", "OVR Toolkit"),
+    ("OVRToolkit.Dashboard", "OVR Toolkit"),
     ("ovrtoolkit.wrist", "OVR Toolkit"),
     ("OVRToolkit", "OVR Toolkit"),
     ("steam.overlay.1009850", "OVR Advanced Settings"),
@@ -65,6 +74,16 @@ struct HmdMatrix34 {
 #[derive(Debug, Clone, Copy, Default)]
 struct HmdVector3 {
     v: [f32; 3],
+}
+
+/// OpenVR `VRTextureBounds_t` C-ABI 構造体（UV 範囲）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct VrTextureBounds {
+    u_min: f32,
+    v_min: f32,
+    u_max: f32,
+    v_max: f32,
 }
 
 #[repr(C)]
@@ -121,11 +140,17 @@ type CreateOverlayFn = unsafe extern "system" fn(
     p_overlay_handle: *mut u64,
 ) -> i32;
 type DestroyOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
+type SetOverlayFlagFn =
+    unsafe extern "system" fn(ul_overlay_handle: u64, e_overlay_flag: i32, b_enabled: bool) -> i32;
 type SetOverlayAlphaFn = unsafe extern "system" fn(ul_overlay_handle: u64, f_alpha: f32) -> i32;
 type SetOverlaySortOrderFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, un_sort_order: u32) -> i32;
 type SetOverlayWidthInMetersFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, f_width_in_meters: f32) -> i32;
+type SetOverlayTextureBoundsFn = unsafe extern "system" fn(
+    ul_overlay_handle: u64,
+    p_overlay_texture_bounds: *const VrTextureBounds,
+) -> i32;
 type SetOverlayTransformTrackedDeviceRelativeFn = unsafe extern "system" fn(
     ul_overlay_handle: u64,
     un_tracked_device: u32,
@@ -133,6 +158,8 @@ type SetOverlayTransformTrackedDeviceRelativeFn = unsafe extern "system" fn(
 ) -> i32;
 type ShowOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
 type HideOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
+type SetOverlayInputMethodFn =
+    unsafe extern "system" fn(ul_overlay_handle: u64, e_input_method: i32) -> i32;
 type SetOverlayRawFn = unsafe extern "system" fn(
     ul_overlay_handle: u64,
     pv_buffer: *const c_void,
@@ -164,16 +191,24 @@ struct OverlaySlots {
     find_overlay: usize,
     create_overlay: usize,
     destroy_overlay: usize,
+    set_overlay_flag: usize,
     set_overlay_alpha: usize,
     set_overlay_sort_order: usize,
     set_overlay_width_in_meters: usize,
+    set_overlay_texture_bounds: usize,
     set_overlay_transform_tracked_device_relative: usize,
     show_overlay: usize,
     hide_overlay: usize,
+    set_overlay_input_method: usize,
     set_overlay_raw: usize,
 }
 
-/// OpenVR `IVRSystem_026`（SteamVR 2.x 現行）の検証済み FnTable スロット番号。
+/// OpenVR `IVRSystem_026`（SteamVR 2.x 現行）の `VR_IVRSystem_FnTable` スロット番号。
+///
+/// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
+/// - 12: `GetDeviceToAbsoluteTrackingPose`
+/// - 18: `GetTrackedDeviceIndexForControllerRole`
+/// - 39: `TriggerHapticPulse`
 const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_026",
     get_device_to_absolute_tracking_pose: 12,
@@ -181,7 +216,12 @@ const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
     trigger_haptic_pulse: 39,
 };
 
-/// OpenVR `IVRSystem_022`（旧 SteamVR フォールバック）の検証済み FnTable スロット番号。
+/// OpenVR `IVRSystem_022`（旧 SteamVR フォールバック）の `VR_IVRSystem_FnTable` スロット番号。
+///
+/// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
+/// - 11: `GetDeviceToAbsoluteTrackingPose`
+/// - 17: `GetTrackedDeviceIndexForControllerRole`
+/// - 35: `TriggerHapticPulse`
 const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_022",
     get_device_to_absolute_tracking_pose: 11,
@@ -189,33 +229,69 @@ const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
     trigger_haptic_pulse: 35,
 };
 
-/// OpenVR `IVROverlay_028`（SteamVR 2.x 現行）の検証済み FnTable スロット番号。
+/// OpenVR `IVROverlay_028`（SteamVR 2.5+ 現行）の `VR_IVROverlay_FnTable` スロット番号。
+///
+/// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
+/// -  0: `FindOverlay`
+/// -  1: `CreateOverlay`
+/// -  3: `DestroyOverlay`（`027` からの +1 シフト）
+/// - 11: `SetOverlayFlag`
+/// - 16: `SetOverlayAlpha`
+/// - 20: `SetOverlaySortOrder`
+/// - 22: `SetOverlayWidthInMeters`
+/// - 30: `SetOverlayTextureBounds`
+/// - 35: `SetOverlayTransformTrackedDeviceRelative`
+/// - 43: `ShowOverlay`（`027` からの +2 シフト）
+/// - 44: `HideOverlay`
+/// - 50: `SetOverlayInputMethod`
+/// - 62: `SetOverlayRaw`
 const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
     version: "FnTable:IVROverlay_028",
     find_overlay: 0,
     create_overlay: 1,
     destroy_overlay: 3,
+    set_overlay_flag: 11,
     set_overlay_alpha: 16,
     set_overlay_sort_order: 20,
     set_overlay_width_in_meters: 22,
+    set_overlay_texture_bounds: 30,
     set_overlay_transform_tracked_device_relative: 35,
     show_overlay: 43,
     hide_overlay: 44,
+    set_overlay_input_method: 50,
     set_overlay_raw: 62,
 };
 
-/// OpenVR `IVROverlay_027`（旧 SteamVR フォールバック）の検証済み FnTable スロット番号。
+/// OpenVR `IVROverlay_027`（SteamVR 2.0〜2.4 フォールバック）の `VR_IVROverlay_FnTable` スロット番号。
+///
+/// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
+/// -  0: `FindOverlay`
+/// -  1: `CreateOverlay`
+/// -  2: `DestroyOverlay`
+/// - 10: `SetOverlayFlag`
+/// - 15: `SetOverlayAlpha`
+/// - 19: `SetOverlaySortOrder`
+/// - 21: `SetOverlayWidthInMeters`
+/// - 29: `SetOverlayTextureBounds`
+/// - 34: `SetOverlayTransformTrackedDeviceRelative`
+/// - 41: `ShowOverlay`
+/// - 42: `HideOverlay`
+/// - 48: `SetOverlayInputMethod`
+/// - 60: `SetOverlayRaw`
 const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     version: "FnTable:IVROverlay_027",
     find_overlay: 0,
     create_overlay: 1,
     destroy_overlay: 2,
+    set_overlay_flag: 10,
     set_overlay_alpha: 15,
     set_overlay_sort_order: 19,
     set_overlay_width_in_meters: 21,
+    set_overlay_texture_bounds: 29,
     set_overlay_transform_tracked_device_relative: 34,
     show_overlay: 41,
     hide_overlay: 42,
+    set_overlay_input_method: 48,
     set_overlay_raw: 60,
 };
 
@@ -229,12 +305,15 @@ struct OverlayApi {
     find_overlay: FindOverlayFn,
     create_overlay: CreateOverlayFn,
     destroy_overlay: DestroyOverlayFn,
+    set_flag: SetOverlayFlagFn,
     set_alpha: SetOverlayAlphaFn,
     set_sort_order: SetOverlaySortOrderFn,
     set_width: SetOverlayWidthInMetersFn,
+    set_texture_bounds: SetOverlayTextureBoundsFn,
     set_transform_relative: SetOverlayTransformTrackedDeviceRelativeFn,
     show: ShowOverlayFn,
     hide: HideOverlayFn,
+    set_input_method: SetOverlayInputMethodFn,
     set_raw: SetOverlayRawFn,
 }
 
@@ -345,6 +424,22 @@ impl OverlayBackend for OpenVrBackend {
             });
         }
         sess.overlay_handle = handle;
+
+        // 物理タッチ専用オーバーレイとして OVR Toolkit / XSOverlay のレーザーフォーカスと
+        // 干渉しないよう入力方式を None とし、明示的な UV 範囲 (0..1, 0..1) を初期設定する。
+        let bounds = VrTextureBounds {
+            u_min: 0.0,
+            v_min: 0.0,
+            u_max: 1.0,
+            v_max: 1.0,
+        };
+        // SAFETY: 作成したばかりの有効なハンドルに対し入力方式を設定する。
+        let input_code =
+            unsafe { (sess.overlay.set_input_method)(handle, VR_OVERLAY_INPUT_METHOD_NONE) };
+        check_overlay_err("SetOverlayInputMethod", input_code)?;
+        // SAFETY: 作成したばかりの有効なハンドルに対し `VrTextureBounds` 参照を渡す。
+        let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &bounds) };
+        check_overlay_err("SetOverlayTextureBounds", bounds_code)?;
         Ok(())
     }
 
@@ -437,6 +532,56 @@ impl OverlayBackend for OpenVrBackend {
         // SAFETY: 有効なオーバーレイハンドルと優先度を渡す。
         let code = unsafe { (sess.overlay.set_sort_order)(sess.overlay_handle, sort_order) };
         check_overlay_err("SetOverlaySortOrder", code)
+    }
+
+    fn set_overlay_input_method_none(&mut self) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_ref() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
+            return Ok(());
+        }
+        // SAFETY: 有効なオーバーレイハンドルと `VROverlayInputMethod_None` を渡す。
+        let code = unsafe {
+            (sess.overlay.set_input_method)(sess.overlay_handle, VR_OVERLAY_INPUT_METHOD_NONE)
+        };
+        check_overlay_err("SetOverlayInputMethod", code)
+    }
+
+    fn set_overlay_texture_bounds(
+        &mut self,
+        u_min: f32,
+        v_min: f32,
+        u_max: f32,
+        v_max: f32,
+    ) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_ref() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
+            return Ok(());
+        }
+        let bounds = VrTextureBounds {
+            u_min,
+            v_min,
+            u_max,
+            v_max,
+        };
+        // SAFETY: 有効なオーバーレイハンドルと `VrTextureBounds` 参照を渡す。
+        let code = unsafe { (sess.overlay.set_texture_bounds)(sess.overlay_handle, &bounds) };
+        check_overlay_err("SetOverlayTextureBounds", code)
+    }
+
+    fn set_overlay_flag(&mut self, flag: i32, enabled: bool) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_ref() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
+            return Ok(());
+        }
+        // SAFETY: 有効なオーバーレイハンドルとフラグ値を渡す。
+        let code = unsafe { (sess.overlay.set_flag)(sess.overlay_handle, flag, enabled) };
+        check_overlay_err("SetOverlayFlag", code)
     }
 
     fn set_overlay_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -878,6 +1023,7 @@ where
                         load_fn_slot::<CreateOverlayFn>(table, slots.create_overlay)?;
                     let destroy_overlay =
                         load_fn_slot::<DestroyOverlayFn>(table, slots.destroy_overlay)?;
+                    let set_flag = load_fn_slot::<SetOverlayFlagFn>(table, slots.set_overlay_flag)?;
                     let set_alpha =
                         load_fn_slot::<SetOverlayAlphaFn>(table, slots.set_overlay_alpha)?;
                     let set_sort_order =
@@ -886,6 +1032,10 @@ where
                         table,
                         slots.set_overlay_width_in_meters,
                     )?;
+                    let set_texture_bounds = load_fn_slot::<SetOverlayTextureBoundsFn>(
+                        table,
+                        slots.set_overlay_texture_bounds,
+                    )?;
                     let set_transform_relative =
                         load_fn_slot::<SetOverlayTransformTrackedDeviceRelativeFn>(
                             table,
@@ -893,17 +1043,24 @@ where
                         )?;
                     let show = load_fn_slot::<ShowOverlayFn>(table, slots.show_overlay)?;
                     let hide = load_fn_slot::<HideOverlayFn>(table, slots.hide_overlay)?;
+                    let set_input_method = load_fn_slot::<SetOverlayInputMethodFn>(
+                        table,
+                        slots.set_overlay_input_method,
+                    )?;
                     let set_raw = load_fn_slot::<SetOverlayRawFn>(table, slots.set_overlay_raw)?;
                     OverlayApi {
                         find_overlay,
                         create_overlay,
                         destroy_overlay,
+                        set_flag,
                         set_alpha,
                         set_sort_order,
                         set_width,
+                        set_texture_bounds,
                         set_transform_relative,
                         show,
                         hide,
+                        set_input_method,
                         set_raw,
                     }
                 };
@@ -1350,7 +1507,83 @@ mod tests {
     fn openvr_abi_struct_sizes_match_c_spec() {
         assert_eq!(std::mem::size_of::<HmdMatrix34>(), 48);
         assert_eq!(std::mem::size_of::<HmdVector3>(), 12);
+        assert_eq!(std::mem::size_of::<VrTextureBounds>(), 16);
         assert_eq!(std::mem::size_of::<TrackedDevicePose>(), 80);
+    }
+
+    #[test]
+    fn overlay_fntable_slot_deltas_are_consistent() {
+        // IVROverlay_027 -> IVROverlay_028:
+        // スロット 2 に 1 メソッド追加 (+1)、ShowOverlay 前にさらに 1 メソッド追加 (+2)
+        assert_eq!(
+            OVERLAY_SLOTS_028.find_overlay,
+            OVERLAY_SLOTS_027.find_overlay
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.create_overlay,
+            OVERLAY_SLOTS_027.create_overlay
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.destroy_overlay,
+            OVERLAY_SLOTS_027.destroy_overlay + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_flag,
+            OVERLAY_SLOTS_027.set_overlay_flag + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_alpha,
+            OVERLAY_SLOTS_027.set_overlay_alpha + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_sort_order,
+            OVERLAY_SLOTS_027.set_overlay_sort_order + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_width_in_meters,
+            OVERLAY_SLOTS_027.set_overlay_width_in_meters + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_texture_bounds,
+            OVERLAY_SLOTS_027.set_overlay_texture_bounds + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_transform_tracked_device_relative,
+            OVERLAY_SLOTS_027.set_overlay_transform_tracked_device_relative + 1
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.show_overlay,
+            OVERLAY_SLOTS_027.show_overlay + 2
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.hide_overlay,
+            OVERLAY_SLOTS_027.hide_overlay + 2
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_input_method,
+            OVERLAY_SLOTS_027.set_overlay_input_method + 2
+        );
+        assert_eq!(
+            OVERLAY_SLOTS_028.set_overlay_raw,
+            OVERLAY_SLOTS_027.set_overlay_raw + 2
+        );
+    }
+
+    #[test]
+    fn known_external_keys_cover_major_ovr_tools() {
+        let keys: Vec<&str> = KNOWN_EXTERNAL_KEYS.iter().map(|(k, _)| *k).collect();
+        for required in [
+            "xiexe.xsoverlay.wrist",
+            "xiexe.xsoverlay",
+            "OVRToolkit.Wrist",
+            "OVRToolkit.Dashboard",
+            "VRCX",
+        ] {
+            assert!(
+                keys.contains(&required),
+                "KNOWN_EXTERNAL_KEYS に {required} が含まれること"
+            );
+        }
     }
 
     #[test]

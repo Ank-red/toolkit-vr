@@ -56,6 +56,30 @@ pub trait OverlayBackend: Send {
     /// オーバーレイの描画優先度を設定する。
     fn set_overlay_sort_order(&mut self, sort_order: u32) -> Result<(), OverlayError>;
 
+    /// オーバーレイの入力方式を無効化（`VROverlayInputMethod_None`）する。
+    ///
+    /// 物理タッチ専用時に OVR Toolkit / XSOverlay 等のレーザーフォーカスと
+    /// 衝突しないよう明示設定するために使用する。
+    fn set_overlay_input_method_none(&mut self) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// オーバーレイのテクスチャ UV 範囲を明示設定する。
+    fn set_overlay_texture_bounds(
+        &mut self,
+        _u_min: f32,
+        _v_min: f32,
+        _u_max: f32,
+        _v_max: f32,
+    ) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// オーバーレイのフラグ（OpenVR `VROverlayFlags`）を設定する。
+    fn set_overlay_flag(&mut self, _flag: i32, _enabled: bool) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
     /// オーバーレイの表示／非表示を切り替える。
     fn set_overlay_visible(&mut self, visible: bool) -> Result<(), OverlayError>;
 
