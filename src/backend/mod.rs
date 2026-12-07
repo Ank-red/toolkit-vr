@@ -2,6 +2,10 @@
 
 pub mod openvr;
 
+pub use openvr::{
+    VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
+};
+
 use crate::error::OverlayError;
 use crate::math::Mat34;
 
@@ -105,6 +109,8 @@ pub struct NullBackend {
     visible: bool,
     tracking: TrackingSnapshot,
     external_conflicts: Vec<String>,
+    last_sort_order: Option<u32>,
+    applied_flags: Vec<(i32, bool)>,
     last_haptic_count: u32,
     upload_count: u32,
 }
@@ -117,6 +123,8 @@ impl NullBackend {
             visible: false,
             tracking,
             external_conflicts: Vec::new(),
+            last_sort_order: None,
+            applied_flags: Vec::new(),
             last_haptic_count: 0,
             upload_count: 0,
         }
@@ -125,6 +133,16 @@ impl NullBackend {
     /// 検出されたことにする外部オーバーレイ名を設定する。
     pub fn set_external_conflicts(&mut self, conflicts: Vec<String>) {
         self.external_conflicts = conflicts;
+    }
+
+    /// 最後に適用された `sort_order` を返す（テスト検証用）。
+    pub const fn last_sort_order(&self) -> Option<u32> {
+        self.last_sort_order
+    }
+
+    /// 適用されたオーバーレイフラグ履歴 `(flag, enabled)` を返す（テスト検証用）。
+    pub fn applied_flags(&self) -> &[(i32, bool)] {
+        &self.applied_flags
     }
 
     /// テクスチャアップロード回数を返す（テスト検証用）。
@@ -181,7 +199,13 @@ impl OverlayBackend for NullBackend {
         Ok(())
     }
 
-    fn set_overlay_sort_order(&mut self, _sort_order: u32) -> Result<(), OverlayError> {
+    fn set_overlay_sort_order(&mut self, sort_order: u32) -> Result<(), OverlayError> {
+        self.last_sort_order = Some(sort_order);
+        Ok(())
+    }
+
+    fn set_overlay_flag(&mut self, flag: i32, enabled: bool) -> Result<(), OverlayError> {
+        self.applied_flags.push((flag, enabled));
         Ok(())
     }
 

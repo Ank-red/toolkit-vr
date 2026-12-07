@@ -42,6 +42,17 @@ const INVALID_OVERLAY_HANDLE: u64 = 0;
 /// `VROverlayInputMethod::VROverlayInputMethod_None`（レーザーマウス入力を受け付けない）。
 const VR_OVERLAY_INPUT_METHOD_NONE: i32 = 0;
 
+/// `VROverlayFlags::VROverlayFlags_SortWithNonSceneOverlays` (`1 << 14 = 16384`)。
+///
+/// シーンアプリ側のオーバーレイであっても非シーンオーバーレイ群と同一のソート対象に含め、
+/// `SetOverlaySortOrder` による手前描画制御を確実に機能させる。
+pub const VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS: u32 = 1 << 14;
+
+/// `VROverlayFlags::VROverlayFlags_HideLaserIntersection` (`1 << 19 = 524288`)。
+///
+/// コントローラレーザーの交点ドット表示を抑止し、物理タッチ用パネル上のレーザー干渉を防ぐ。
+pub const VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION: u32 = 1 << 19;
+
 /// 外部オーバーレイ自動検知の既知キー表 `(key, display_name)`。
 const KNOWN_EXTERNAL_KEYS: &[(&str, &str)] = &[
     ("vrcx.overlay", "VRCX"),
@@ -440,6 +451,7 @@ impl OverlayBackend for OpenVrBackend {
         // SAFETY: 作成したばかりの有効なハンドルに対し `VrTextureBounds` 参照を渡す。
         let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &bounds) };
         check_overlay_err("SetOverlayTextureBounds", bounds_code)?;
+        apply_default_overlay_flags(sess)?;
         Ok(())
     }
 
@@ -576,12 +588,7 @@ impl OverlayBackend for OpenVrBackend {
         let Some(sess) = self.session.as_ref() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
-            return Ok(());
-        }
-        // SAFETY: 有効なオーバーレイハンドルとフラグ値を渡す。
-        let code = unsafe { (sess.overlay.set_flag)(sess.overlay_handle, flag, enabled) };
-        check_overlay_err("SetOverlayFlag", code)
+        apply_overlay_flag_raw(sess, flag, enabled)
     }
 
     fn set_overlay_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -673,6 +680,37 @@ impl OverlayBackend for OpenVrBackend {
         }
         detected
     }
+}
+
+fn apply_default_overlay_flags(sess: &OpenVrSession) -> Result<(), OverlayError> {
+    apply_overlay_flag_u32(sess, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS, true)?;
+    apply_overlay_flag_u32(sess, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, true)?;
+    Ok(())
+}
+
+fn apply_overlay_flag_u32(
+    sess: &OpenVrSession,
+    flag: u32,
+    enabled: bool,
+) -> Result<(), OverlayError> {
+    let flag_i32 = i32::try_from(flag).map_err(|_| OverlayError::OpenVrOverlay {
+        op: "SetOverlayFlag",
+        code: -1,
+    })?;
+    apply_overlay_flag_raw(sess, flag_i32, enabled)
+}
+
+fn apply_overlay_flag_raw(
+    sess: &OpenVrSession,
+    flag: i32,
+    enabled: bool,
+) -> Result<(), OverlayError> {
+    if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
+        return Ok(());
+    }
+    // SAFETY: 解決・非 NULL 検証済みの FnTable `SetOverlayFlag` スロットと有効なハンドルを渡す。
+    let code = unsafe { (sess.overlay.set_flag)(sess.overlay_handle, flag, enabled) };
+    check_overlay_err("SetOverlayFlag", code)
 }
 
 fn to_cstring(value: &str) -> Result<CString, OverlayError> {
@@ -1641,5 +1679,110 @@ mod tests {
         assert_eq!(api[0].kind, CandidateKind::OpenVrApi);
 
         assert!(classify_override_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn overlay_flag_bitmask_constants_match_openvr_c_spec() {
+        assert_eq!(VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS, 1 << 14);
+        assert_eq!(VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS, 16_384);
+        assert_eq!(VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, 1 << 19);
+        assert_eq!(VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, 524_288);
+        assert_eq!(
+            VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS & VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
+            0
+        );
+    }
+
+    #[test]
+    fn resolve_overlay_api_verifies_set_overlay_flag_slot_and_rejects_null() {
+        use std::sync::Mutex;
+
+        static RECORDED_FLAGS: Mutex<Vec<(u64, i32, bool)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn stub_fn() -> i32 {
+            0
+        }
+        unsafe extern "system" fn mock_set_flag(handle: u64, flag: i32, enabled: bool) -> i32 {
+            RECORDED_FLAGS
+                .lock()
+                .expect("lock")
+                .push((handle, flag, enabled));
+            0
+        }
+
+        // 1. 全スロット非 NULL の IVROverlay_028 FnTable を模擬
+        let mut fntable_028: [*const c_void; 64] = [stub_fn as *const c_void; 64];
+        fntable_028[OVERLAY_SLOTS_028.set_overlay_flag] = mock_set_flag as *const c_void;
+
+        let resolver_ok = |name: &str| -> Result<*const *const c_void, i32> {
+            if name == OVERLAY_SLOTS_028.version {
+                Ok(fntable_028.as_ptr())
+            } else {
+                Err(-1)
+            }
+        };
+        let (api, ver) = resolve_overlay_api(&resolver_ok).expect("resolve 028");
+        assert_eq!(ver, "FnTable:IVROverlay_028");
+
+        RECORDED_FLAGS.lock().expect("lock").clear();
+        // SAFETY: テスト内のモック FnTable に設定した関数ポインタを検証呼び出しする。
+        unsafe {
+            assert_eq!(
+                (api.set_flag)(
+                    42,
+                    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32,
+                    true
+                ),
+                0
+            );
+            assert_eq!(
+                (api.set_flag)(42, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true),
+                0
+            );
+        }
+        let recorded = RECORDED_FLAGS.lock().expect("lock").clone();
+        assert_eq!(recorded, vec![(42, 16_384, true), (42, 524_288, true)]);
+
+        // 2. IVROverlay_027 フォールバックでも SetOverlayFlag スロット (10) が解決されること
+        let mut fntable_027: [*const c_void; 64] = [stub_fn as *const c_void; 64];
+        fntable_027[OVERLAY_SLOTS_027.set_overlay_flag] = mock_set_flag as *const c_void;
+        let resolver_027 = |name: &str| -> Result<*const *const c_void, i32> {
+            if name == OVERLAY_SLOTS_027.version {
+                Ok(fntable_027.as_ptr())
+            } else {
+                Err(-1)
+            }
+        };
+        let (api_027, ver_027) = resolve_overlay_api(&resolver_027).expect("resolve 027");
+        assert_eq!(ver_027, "FnTable:IVROverlay_027");
+        RECORDED_FLAGS.lock().expect("lock").clear();
+        // SAFETY: テスト内のモック FnTable に設定した関数ポインタを検証呼び出しする。
+        unsafe {
+            assert_eq!(
+                (api_027.set_flag)(99, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true),
+                0
+            );
+        }
+        assert_eq!(
+            *RECORDED_FLAGS.lock().expect("lock"),
+            vec![(99, 524_288, true)]
+        );
+
+        // 3. SetOverlayFlag スロットが NULL の FnTable は検証で拒否されること
+        let mut fntable_null_flag: [*const c_void; 64] = [stub_fn as *const c_void; 64];
+        fntable_null_flag[OVERLAY_SLOTS_028.set_overlay_flag] = std::ptr::null();
+        let resolver_null = |name: &str| -> Result<*const *const c_void, i32> {
+            if name == OVERLAY_SLOTS_028.version {
+                Ok(fntable_null_flag.as_ptr())
+            } else {
+                Err(-1)
+            }
+        };
+        let err = resolve_overlay_api(&resolver_null)
+            .err()
+            .expect("must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("スロット 11"), "unexpected error: {msg}");
+        assert!(msg.contains("NULL"), "unexpected error: {msg}");
     }
 }
