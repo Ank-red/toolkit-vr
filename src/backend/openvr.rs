@@ -4,9 +4,13 @@
 //! `openvr_api.dll` が見つからない場合でも、SteamVR が標準インストールする
 //! `vrclient_x64.dll`（`openvrpaths.vrpath` から自動検出）を直接ロードして動作する。
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("toolkit-vr OpenVR FFI requires a 64-bit target");
+
 use std::ffi::{CString, c_char, c_void};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::Library;
 use serde::Deserialize;
@@ -53,7 +57,10 @@ pub const VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS: u32 = 1 << 14;
 /// コントローラレーザーの交点ドット表示を抑止し、物理タッチ用パネル上のレーザー干渉を防ぐ。
 pub const VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION: u32 = 1 << 19;
 
-/// 外部オーバーレイ自動検知の既知キー表 `(key, display_name)`。
+/// 外部手首オーバーレイ自動検知の既知キー表 `(key, display_name)`。
+///
+/// 手首パネルを持たないダッシュボード／デスクトップ系（OVR Advanced Settings・Desktop+ 等）は
+/// 自動退避の誤発動を防ぐため対象外とし、手首装着型オーバーレイのみを検知する。
 const KNOWN_EXTERNAL_KEYS: &[(&str, &str)] = &[
     ("vrcx.overlay", "VRCX"),
     ("VRCX", "VRCX"),
@@ -69,8 +76,6 @@ const KNOWN_EXTERNAL_KEYS: &[(&str, &str)] = &[
     ("OVRToolkit.Dashboard", "OVR Toolkit"),
     ("ovrtoolkit.wrist", "OVR Toolkit"),
     ("OVRToolkit", "OVR Toolkit"),
-    ("steam.overlay.1009850", "OVR Advanced Settings"),
-    ("elvissteinjr.DesktopPlus", "Desktop+"),
 ];
 
 // --- OpenVR C-ABI 型定義 ---
@@ -97,6 +102,10 @@ struct VrTextureBounds {
     v_max: f32,
 }
 
+/// OpenVR `TrackedDevicePose_t` C-ABI 構造体。
+///
+/// C 側が `bool` フィールドへ非 `0/1` ビットを書き込んでも未定義動作（UB）にならないよう
+/// `u8` として受け取り、Rust 側で `!= 0` 判定する。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackedDevicePose {
@@ -104,8 +113,8 @@ struct TrackedDevicePose {
     velocity: HmdVector3,
     angular_velocity: HmdVector3,
     tracking_result: i32,
-    pose_is_valid: bool,
-    device_is_connected: bool,
+    pose_is_valid: u8,
+    device_is_connected: u8,
 }
 
 // --- OpenVR 関数ポインタ型 ---
@@ -340,12 +349,45 @@ enum RuntimeTransport {
     },
 }
 
+/// プロセス内で同時に 1 つの OpenVR セッションのみ稼働を許可する排他フラグ。
+///
+/// OpenVR の `VR_InitInternal` / `VR_ShutdownInternal` はプロセスグローバルな単一状態を共有するため、
+/// 2 重初期化および解放競合による Use-After-Free を RAII ガードで遮断する。
+static OPENVR_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// OpenVR セッションのプロセスグローバル排他ロックを保持する RAII ガード。
+#[derive(Debug)]
+struct SessionActiveGuard;
+
+impl SessionActiveGuard {
+    fn acquire() -> Result<Self, OverlayError> {
+        OPENVR_SESSION_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| OverlayError::OpenVrInit {
+                code: -1,
+                message:
+                    "同一プロセス内で既に OpenVR セッションが稼働中です（二重初期化を拒否しました）"
+                        .to_string(),
+            })
+    }
+}
+
+impl Drop for SessionActiveGuard {
+    fn drop(&mut self) {
+        OPENVR_SESSION_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 struct OpenVrSession {
     label: String,
     transport: RuntimeTransport,
     system: SystemApi,
     overlay: OverlayApi,
     overlay_handle: u64,
+    // 重要: 最後に宣言することで `Drop::drop` による終了処理と `transport`（DLL 解放）が
+    // 完了した後に排他フラグを解放する。
+    _active_guard: SessionActiveGuard,
 }
 
 // SAFETY: `OpenVrSession` は単一の専用ワーカースレッドからのみ排他利用される。
@@ -451,7 +493,9 @@ impl OverlayBackend for OpenVrBackend {
         // SAFETY: 作成したばかりの有効なハンドルに対し `VrTextureBounds` 参照を渡す。
         let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &bounds) };
         check_overlay_err("SetOverlayTextureBounds", bounds_code)?;
-        apply_default_overlay_flags(sess)?;
+        // ALVR / Virtual Desktop / OpenComposite 等の互換ランタイムで未実装なフラグがあっても
+        // セッション切断ループに陥らないようベストエフォートで適用する。
+        apply_default_overlay_flags(sess);
         Ok(())
     }
 
@@ -588,7 +632,8 @@ impl OverlayBackend for OpenVrBackend {
         let Some(sess) = self.session.as_ref() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        apply_overlay_flag_raw(sess, flag, enabled)
+        apply_overlay_flag_best_effort(sess.overlay.set_flag, sess.overlay_handle, flag, enabled);
+        Ok(())
     }
 
     fn set_overlay_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -682,35 +727,43 @@ impl OverlayBackend for OpenVrBackend {
     }
 }
 
-fn apply_default_overlay_flags(sess: &OpenVrSession) -> Result<(), OverlayError> {
-    apply_overlay_flag_u32(sess, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS, true)?;
-    apply_overlay_flag_u32(sess, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, true)?;
-    Ok(())
+fn apply_default_overlay_flags(sess: &OpenVrSession) {
+    apply_default_overlay_flags_with(sess.overlay.set_flag, sess.overlay_handle);
 }
 
-fn apply_overlay_flag_u32(
-    sess: &OpenVrSession,
-    flag: u32,
-    enabled: bool,
-) -> Result<(), OverlayError> {
-    let flag_i32 = i32::try_from(flag).map_err(|_| OverlayError::OpenVrOverlay {
-        op: "SetOverlayFlag",
-        code: -1,
-    })?;
-    apply_overlay_flag_raw(sess, flag_i32, enabled)
+fn apply_default_overlay_flags_with(set_flag: SetOverlayFlagFn, overlay_handle: u64) {
+    for flag in [
+        VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
+        VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
+    ] {
+        if let Ok(flag_i32) = i32::try_from(flag) {
+            apply_overlay_flag_best_effort(set_flag, overlay_handle, flag_i32, true);
+        }
+    }
 }
 
-fn apply_overlay_flag_raw(
-    sess: &OpenVrSession,
+/// `SetOverlayFlag` をベストエフォートで適用する。
+///
+/// 互換ランタイム（ALVR / Virtual Desktop / OpenComposite 等）では一部フラグが
+/// 未実装エラーを返す場合があるため、失敗時はログのみ出してセッションを継続する。
+fn apply_overlay_flag_best_effort(
+    set_flag: SetOverlayFlagFn,
+    overlay_handle: u64,
     flag: i32,
     enabled: bool,
-) -> Result<(), OverlayError> {
-    if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
-        return Ok(());
+) -> bool {
+    if overlay_handle == INVALID_OVERLAY_HANDLE {
+        return true;
     }
     // SAFETY: 解決・非 NULL 検証済みの FnTable `SetOverlayFlag` スロットと有効なハンドルを渡す。
-    let code = unsafe { (sess.overlay.set_flag)(sess.overlay_handle, flag, enabled) };
-    check_overlay_err("SetOverlayFlag", code)
+    let code = unsafe { set_flag(overlay_handle, flag, enabled) };
+    if code != 0 {
+        eprintln!(
+            "[toolkit-vr] SetOverlayFlag(flag={flag}, enabled={enabled}) がエラーコード {code} を返しましたが、互換ランタイム対応のため継続します"
+        );
+        return false;
+    }
+    true
 }
 
 fn to_cstring(value: &str) -> Result<CString, OverlayError> {
@@ -746,12 +799,132 @@ fn valid_device_index(idx: u32) -> Option<u32> {
 
 fn extract_valid_pose(poses: &[TrackedDevicePose], idx: usize) -> Option<Mat34> {
     let pose = poses.get(idx)?;
-    if pose.device_is_connected && pose.pose_is_valid {
+    if pose.device_is_connected != 0 && pose.pose_is_valid != 0 {
         Some(Mat34 {
             m: pose.device_to_absolute_tracking.m,
         })
     } else {
         None
+    }
+}
+
+/// 動的ライブラリロード用に検証済みのパス種別。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ValidatedDllPath {
+    /// ディレクトリ区切りを含まない単一ファイル名（例: `openvr_api.dll`）。
+    BareFileName(PathBuf),
+    /// UNC・相対パスを除外したローカル絶対パス。
+    AbsoluteLocalPath(PathBuf),
+}
+
+/// Windows 向け `LoadLibraryExW` の安全検索フラグ（CWD 除外・裸のファイル名用）。
+#[cfg(target_os = "windows")]
+const WIN_LOAD_FLAGS_BARE_NAME: u32 = 0x0000_0200 | 0x0000_0800 | 0x0000_0400; // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | SYSTEM32 | USER_DIRS (0x0E00)
+
+/// Windows 向け `LoadLibraryExW` の安全検索フラグ（絶対パス指定用）。
+#[cfg(target_os = "windows")]
+const WIN_LOAD_FLAGS_ABSOLUTE_PATH: u32 = 0x0000_0100 | 0x0000_1000; // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | DEFAULT_DIRS (0x1100)
+
+/// パス文字列が UNC パス（`\\server\share`・`//server/share`・`\\?\UNC\`）または
+/// 非ローカルの Windows デバイスパスに該当するか判定する。
+fn is_unc_or_network_path(raw: &str) -> bool {
+    let normalized = raw.replace('/', "\\");
+    let upper = normalized.to_ascii_uppercase();
+    if upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\\.\UNC\") {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_local_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        return !is_local_drive;
+    }
+    normalized.starts_with(r"\\")
+}
+
+/// Windows の `fs::canonicalize` が付与する `\\?\C:\...` プレフィックスを通常パス長に限り除去する。
+#[cfg(target_os = "windows")]
+fn strip_verbatim_drive_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_local_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if is_local_drive && rest.len() < 260 {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// 動的ライブラリのロード対象パスを検証し、UNC パスおよび相対パスを拒否する。
+fn validate_dll_path(path: &Path) -> Result<ValidatedDllPath, OverlayError> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(OverlayError::RuntimeNotFound(
+            "無効な DLL パスが指定されました".to_string(),
+        ));
+    }
+
+    if is_unc_or_network_path(&raw) {
+        return Err(OverlayError::RuntimeNotFound(format!(
+            "UNC パスからの DLL ロードは禁止されています: {}",
+            path.display()
+        )));
+    }
+
+    let has_path_syntax = raw.contains(['/', '\\', ':']);
+    if !has_path_syntax {
+        if raw == "." || raw == ".." {
+            return Err(OverlayError::RuntimeNotFound(format!(
+                "相対パスからの DLL ロードは禁止されています: {}",
+                path.display()
+            )));
+        }
+        return Ok(ValidatedDllPath::BareFileName(path.to_path_buf()));
+    }
+
+    if !path.is_absolute() {
+        return Err(OverlayError::RuntimeNotFound(format!(
+            "相対パスからの DLL ロードは禁止されています: {}",
+            path.display()
+        )));
+    }
+
+    if let Ok(canonical) = fs::canonicalize(path) {
+        let canonical_str = canonical.to_string_lossy();
+        if is_unc_or_network_path(&canonical_str) {
+            return Err(OverlayError::RuntimeNotFound(format!(
+                "正規化後パスが UNC に解決されたため DLL ロードを拒否しました: {}",
+                path.display()
+            )));
+        }
+        #[cfg(target_os = "windows")]
+        let resolved = strip_verbatim_drive_prefix(canonical);
+        #[cfg(not(target_os = "windows"))]
+        let resolved = canonical;
+        return Ok(ValidatedDllPath::AbsoluteLocalPath(resolved));
+    }
+
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(OverlayError::RuntimeNotFound(format!(
+            "未解決の '..' を含む DLL パスは許可されていません: {}",
+            path.display()
+        )));
+    }
+
+    Ok(ValidatedDllPath::AbsoluteLocalPath(path.to_path_buf()))
+}
+
+#[cfg(target_os = "windows")]
+fn win_load_flags_for(validated: &ValidatedDllPath) -> u32 {
+    match validated {
+        ValidatedDllPath::BareFileName(_) => WIN_LOAD_FLAGS_BARE_NAME,
+        ValidatedDllPath::AbsoluteLocalPath(_) => WIN_LOAD_FLAGS_ABSOLUTE_PATH,
     }
 }
 
@@ -768,57 +941,72 @@ struct RuntimeCandidate {
     require_exists: bool,
 }
 
-/// Windows では DLL 同階層の依存 DLL を解決できるよう検索フラグ付きでロードする。
+/// Windows では CWD を検索対象から完全除外した `LoadLibraryExW` フラグのみでロードする。
 #[cfg(target_os = "windows")]
-unsafe fn load_dynamic_library(path: &Path) -> Result<Library, libloading::Error> {
+unsafe fn load_dynamic_library(path: &Path) -> Result<Library, OverlayError> {
     use libloading::os::windows::Library as WinLibrary;
 
-    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    let validated = validate_dll_path(path)?;
+    let flags = win_load_flags_for(&validated);
+    let target = match validated {
+        ValidatedDllPath::BareFileName(p) | ValidatedDllPath::AbsoluteLocalPath(p) => p,
+    };
 
-    let has_dir = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
-    if has_dir {
-        if path.is_absolute()
-            && let Ok(lib) = unsafe {
-                WinLibrary::load_with_flags(
-                    path,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-                )
-            }
-        {
-            return Ok(Library::from(lib));
-        }
-        if let Ok(lib) = unsafe { WinLibrary::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH) }
-        {
-            return Ok(Library::from(lib));
-        }
-    }
-
-    unsafe { Library::new(path) }
+    // SAFETY: UNC・相対パス除外済みパスに対し、CWD 検索を無効化したフラグで LoadLibraryExW を呼ぶ。
+    let lib = unsafe { WinLibrary::load_with_flags(&target, flags) }
+        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    Ok(Library::from(lib))
 }
 
-/// 非 Windows 環境では標準の動的ライブラリロードを行う。
+/// 非 Windows 環境では検証済みパスに対して動的ライブラリロードを行う。
 #[cfg(not(target_os = "windows"))]
-unsafe fn load_dynamic_library(path: &Path) -> Result<Library, libloading::Error> {
-    unsafe { Library::new(path) }
+unsafe fn load_dynamic_library(path: &Path) -> Result<Library, OverlayError> {
+    let target = match validate_dll_path(path)? {
+        ValidatedDllPath::BareFileName(p) | ValidatedDllPath::AbsoluteLocalPath(p) => p,
+    };
+    // SAFETY: 検証済みパスに対して動的ライブラリをロードする。
+    unsafe { Library::new(&target) }.map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))
+}
+
+struct OpenVrSessionParts {
+    label: String,
+    transport: RuntimeTransport,
+    system: SystemApi,
+    overlay: OverlayApi,
 }
 
 /// `openvr_api.dll` または SteamVR の `vrclient_x64.dll` へ動的接続する。
 fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayError> {
+    let active_guard = SessionActiveGuard::acquire()?;
     let mut first_init_err: Option<OverlayError> = None;
     let mut load_errors = Vec::new();
 
     for candidate in build_runtime_candidates(dll_override) {
+        if is_unc_or_network_path(&candidate.path.to_string_lossy()) {
+            load_errors.push(format!(
+                "{}: UNC パスからの DLL ロードは禁止されています",
+                candidate.path.display()
+            ));
+            continue;
+        }
         if candidate.require_exists && !candidate.path.is_file() {
             continue;
         }
         let res = match candidate.kind {
-            CandidateKind::OpenVrApi => try_connect_via_openvr_api(&candidate.path),
-            CandidateKind::VrClient => try_connect_via_vrclient(&candidate.path),
+            CandidateKind::OpenVrApi => try_connect_via_openvr_api(&candidate.path, &active_guard),
+            CandidateKind::VrClient => try_connect_via_vrclient(&candidate.path, &active_guard),
         };
         match res {
-            Ok(session) => return Ok(session),
+            Ok(parts) => {
+                return Ok(OpenVrSession {
+                    label: parts.label,
+                    transport: parts.transport,
+                    system: parts.system,
+                    overlay: parts.overlay,
+                    overlay_handle: INVALID_OVERLAY_HANDLE,
+                    _active_guard: active_guard,
+                });
+            }
             Err(err @ OverlayError::OpenVrInit { .. }) => {
                 if first_init_err.is_none() {
                     first_init_err = Some(err);
@@ -845,10 +1033,12 @@ fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayEr
     Err(OverlayError::RuntimeNotFound(detail))
 }
 
-fn try_connect_via_openvr_api(path: &Path) -> Result<OpenVrSession, OverlayError> {
+fn try_connect_via_openvr_api(
+    path: &Path,
+    _guard: &SessionActiveGuard,
+) -> Result<OpenVrSessionParts, OverlayError> {
     // SAFETY: 動的ライブラリをロードし OpenVR C-API シンボルを解決する。
-    let lib = unsafe { load_dynamic_library(path) }
-        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    let lib = unsafe { load_dynamic_library(path) }?;
 
     let (init_fn, shutdown_fn, get_iface_fn) = unsafe {
         let init_sym = lib
@@ -897,7 +1087,7 @@ fn try_connect_via_openvr_api(path: &Path) -> Result<OpenVrSession, OverlayError
         }
     };
 
-    Ok(OpenVrSession {
+    Ok(OpenVrSessionParts {
         label: format!("OpenVR (openvr_api, {ver_label})"),
         transport: RuntimeTransport::OpenVrApi {
             _lib: lib,
@@ -905,19 +1095,21 @@ fn try_connect_via_openvr_api(path: &Path) -> Result<OpenVrSession, OverlayError
         },
         system,
         overlay,
-        overlay_handle: INVALID_OVERLAY_HANDLE,
     })
 }
 
-fn try_connect_via_vrclient(path: &Path) -> Result<OpenVrSession, OverlayError> {
+fn try_connect_via_vrclient(
+    path: &Path,
+    _guard: &SessionActiveGuard,
+) -> Result<OpenVrSessionParts, OverlayError> {
+    validate_dll_path(path)?;
     if !path.is_file() {
         return Err(OverlayError::RuntimeNotFound(
             "vrclient ライブラリが存在しません".to_string(),
         ));
     }
     // SAFETY: SteamVR ランタイムの vrclient ライブラリをロードしファクトリを取得する。
-    let lib = unsafe { load_dynamic_library(path) }
-        .map_err(|e| OverlayError::RuntimeNotFound(e.to_string()))?;
+    let lib = unsafe { load_dynamic_library(path) }?;
 
     let factory_fn: VrClientCoreFactoryFn = unsafe {
         let sym = lib
@@ -984,7 +1176,7 @@ fn try_connect_via_vrclient(path: &Path) -> Result<OpenVrSession, OverlayError> 
         }
     };
 
-    Ok(OpenVrSession {
+    Ok(OpenVrSessionParts {
         label: format!("OpenVR (vrclient, {ver_label})"),
         transport: RuntimeTransport::VrClientCore {
             _lib: lib,
@@ -993,7 +1185,6 @@ fn try_connect_via_vrclient(path: &Path) -> Result<OpenVrSession, OverlayError> 
         },
         system,
         overlay,
-        overlay_handle: INVALID_OVERLAY_HANDLE,
     })
 }
 
@@ -1184,7 +1375,8 @@ fn classify_override_candidates(raw: &str) -> Vec<RuntimeCandidate> {
         return Vec::new();
     }
     let path = PathBuf::from(trimmed);
-    if path.is_dir() {
+    // UNC パスに対して `is_dir()` を呼ぶと SMB 通信が発生するため事前に除外する。
+    if !is_unc_or_network_path(trimmed) && path.is_dir() {
         return runtime_root_candidates(&path, false);
     }
     let is_vrclient = path
@@ -1784,5 +1976,186 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("スロット 11"), "unexpected error: {msg}");
         assert!(msg.contains("NULL"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn known_external_keys_exclude_non_wrist_overlays() {
+        let keys: Vec<&str> = KNOWN_EXTERNAL_KEYS.iter().map(|(k, _)| *k).collect();
+        let names: Vec<&str> = KNOWN_EXTERNAL_KEYS.iter().map(|(_, n)| *n).collect();
+        for excluded_key in ["steam.overlay.1009850", "elvissteinjr.DesktopPlus"] {
+            assert!(
+                !keys.contains(&excluded_key),
+                "非手首オーバーレイ {excluded_key} は自動退避対象から除外されること"
+            );
+        }
+        for excluded_name in ["OVR Advanced Settings", "Desktop+"] {
+            assert!(
+                !names.contains(&excluded_name),
+                "非手首オーバーレイ {excluded_name} は自動退避対象から除外されること"
+            );
+        }
+    }
+
+    #[test]
+    fn session_active_guard_blocks_double_init_and_releases_on_drop() {
+        use std::sync::Mutex;
+
+        static TEST_GUARD_LOCK: Mutex<()> = Mutex::new(());
+        let _serial = TEST_GUARD_LOCK.lock().expect("lock");
+
+        assert!(!OPENVR_SESSION_ACTIVE.load(Ordering::Acquire));
+
+        let guard = SessionActiveGuard::acquire().expect("first acquire must succeed");
+        assert!(OPENVR_SESSION_ACTIVE.load(Ordering::Acquire));
+
+        let second = SessionActiveGuard::acquire();
+        assert!(second.is_err(), "second acquire while active must fail");
+
+        let mut backend = OpenVrBackend::new();
+        let connect_err = backend.try_connect(None).expect_err("double init blocked");
+        assert!(
+            connect_err.to_string().contains("既に OpenVR セッション"),
+            "unexpected error: {connect_err}"
+        );
+
+        drop(guard);
+        assert!(!OPENVR_SESSION_ACTIVE.load(Ordering::Acquire));
+
+        let reacquired = SessionActiveGuard::acquire().expect("reacquire after drop");
+        drop(reacquired);
+        assert!(!OPENVR_SESSION_ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn validate_dll_path_rejects_unc_and_relative_paths_and_allows_safe_paths() {
+        // UNC パス（\\・//・\\?\UNC\ 等）は即拒否
+        for unc in [
+            r"\\attacker\share\openvr_api.dll",
+            "//attacker/share/openvr_api.dll",
+            r"\\?\UNC\attacker\share\openvr_api.dll",
+            r"\\?\unc\attacker\share\openvr_api.dll",
+            "//?/UNC/attacker/share/openvr_api.dll",
+            r"\\.\UNC\attacker\share\openvr_api.dll",
+            r"\\.\pipe\openvr_api.dll",
+        ] {
+            let err = validate_dll_path(Path::new(unc))
+                .expect_err(&format!("UNC パス {unc} は拒否されること"));
+            assert!(
+                err.to_string().contains("UNC"),
+                "UNC エラー詳細が含まれること ({unc}): {err}"
+            );
+        }
+
+        // 相対パスは即拒否
+        for rel in [
+            r".\openvr_api.dll",
+            "./openvr_api.dll",
+            r"..\openvr_api.dll",
+            "../openvr_api.dll",
+            r"bin\openvr_api.dll",
+            "bin/openvr_api.dll",
+            "C:openvr_api.dll",
+            ".",
+            "..",
+            "   ",
+        ] {
+            assert!(
+                validate_dll_path(Path::new(rel)).is_err(),
+                "相対・不正パス {rel} は拒否されること"
+            );
+        }
+
+        // 裸のファイル名は許可
+        let bare = validate_dll_path(Path::new("openvr_api.dll")).expect("bare filename allowed");
+        assert_eq!(
+            bare,
+            ValidatedDllPath::BareFileName(PathBuf::from("openvr_api.dll"))
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(win_load_flags_for(&bare), 0x0000_0E00);
+            assert!(
+                validate_dll_path(Path::new(r"\openvr_api.dll")).is_err(),
+                "ドライブ未指定のルート相対パスは拒否されること"
+            );
+
+            let abs = validate_dll_path(Path::new(
+                r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\openvr_api.dll",
+            ))
+            .expect("absolute windows path allowed");
+            assert!(matches!(abs, ValidatedDllPath::AbsoluteLocalPath(_)));
+            assert_eq!(win_load_flags_for(&abs), 0x0000_1100);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let abs = validate_dll_path(Path::new("/usr/lib/libopenvr_api.so"))
+                .expect("absolute unix path allowed");
+            assert!(matches!(abs, ValidatedDllPath::AbsoluteLocalPath(_)));
+        }
+
+        // 実在するローカル一時ファイルは正規化後も許可される
+        let tmp_file = std::env::temp_dir().join(format!(
+            "toolkit_vr_dll_path_test_{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&tmp_file, b"stub").expect("write temp file");
+        let canonical_ok = validate_dll_path(&tmp_file).expect("existing local file allowed");
+        assert!(matches!(
+            canonical_ok,
+            ValidatedDllPath::AbsoluteLocalPath(_)
+        ));
+        let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn extract_valid_pose_handles_non_binary_c_bool_bytes_safely() {
+        let mut pose = TrackedDevicePose::default();
+        pose.device_to_absolute_tracking.m[0][3] = 1.25;
+
+        // 0 は false
+        pose.device_is_connected = 0;
+        pose.pose_is_valid = 1;
+        assert!(extract_valid_pose(&[pose], 0).is_none());
+
+        pose.device_is_connected = 1;
+        pose.pose_is_valid = 0;
+        assert!(extract_valid_pose(&[pose], 0).is_none());
+
+        // C 側からの非 0/1 ビット (2, 0xFF) でも UB にならず true として扱われる
+        pose.device_is_connected = 2;
+        pose.pose_is_valid = 0xFF;
+        let mat = extract_valid_pose(&[pose], 0).expect("non-zero u8 flags must be valid");
+        assert!((mat.m[0][3] - 1.25).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn set_overlay_flag_is_best_effort_on_compat_runtime_errors() {
+        use std::sync::Mutex;
+
+        static CALL_LOG: Mutex<Vec<(u64, i32, bool)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn failing_set_flag(handle: u64, flag: i32, enabled: bool) -> i32 {
+            CALL_LOG.lock().expect("lock").push((handle, flag, enabled));
+            // ALVR / Virtual Desktop 等の未実装エラー応答を模擬
+            10
+        }
+
+        CALL_LOG.lock().expect("lock").clear();
+        apply_default_overlay_flags_with(failing_set_flag, 77);
+
+        let calls = CALL_LOG.lock().expect("lock").clone();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    77,
+                    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32,
+                    true
+                ),
+                (77, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true),
+            ]
+        );
     }
 }
