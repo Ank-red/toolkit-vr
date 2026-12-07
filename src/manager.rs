@@ -3,9 +3,9 @@
 //! 60Hz トラッキング更新、腕時計チラ見判定、物理タッチ判定、ハプティクス通知、
 //! 複数アプリ間の競合調停、および SteamVR 自動再接続を一貫管理する。
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Component, Path};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, Prefix};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -48,6 +48,33 @@ const CURSOR_UPLOAD_INTERVAL: Duration = Duration::from_millis(50);
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(200);
 /// 診断ログファイルの単一ファイル上限サイズ（10MB）。
 const MAX_DIAGNOSTICS_LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// 診断ログローテーション時のヘッダ検証で先頭から読み取る最大バイト数。
+const DIAGNOSTICS_HEADER_PROBE_BYTES: u64 = 512;
+
+/// ワーカースレッド終了・パニック巻き戻し時に `running = false` を確実に設定する RAII ガード。
+struct RunningResetGuard {
+    shared_status: Arc<RwLock<OverlayRuntimeStatus>>,
+    shared_diagnostics: Arc<RwLock<Option<OverlayDiagnostics>>>,
+}
+
+impl Drop for RunningResetGuard {
+    fn drop(&mut self) {
+        let mut status_guard = match self.shared_status.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        status_guard.running = false;
+        status_guard.steamvr_connected = false;
+        status_guard.visible = false;
+        drop(status_guard);
+
+        let mut diag_guard = match self.shared_diagnostics.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *diag_guard = None;
+    }
+}
 
 enum WorkerCommand {
     UpdatePanel(PanelSpec),
@@ -192,8 +219,10 @@ impl VrOverlayManager {
         };
         let shared_status = Arc::new(RwLock::new(initial_status.clone()));
         let worker_status = Arc::clone(&shared_status);
+        let guard_status = Arc::clone(&shared_status);
         let shared_diagnostics = Arc::new(RwLock::new(None));
         let worker_diagnostics = Arc::clone(&shared_diagnostics);
+        let guard_diagnostics = Arc::clone(&shared_diagnostics);
         let initial_mount_preset = config.mount_preset;
 
         let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
@@ -201,6 +230,10 @@ impl VrOverlayManager {
         let join = thread::Builder::new()
             .name(format!("toolkit-vr-{}", identity.app_id))
             .spawn(move || {
+                let _running_guard = RunningResetGuard {
+                    shared_status: guard_status,
+                    shared_diagnostics: guard_diagnostics,
+                };
                 let mut worker = OverlayWorker {
                     identity,
                     spec: initial_panel,
@@ -222,6 +255,7 @@ impl VrOverlayManager {
                     last_applied_sort_order: None,
                     last_effective_mount_preset: initial_mount_preset,
                     last_auto_evaded: false,
+                    last_interaction_locked: false,
                     cached_base_panel: None,
                     last_texture_upload: None,
                     last_visible_sent: None,
@@ -296,6 +330,7 @@ struct OverlayWorker<B, F> {
     last_applied_sort_order: Option<u32>,
     last_effective_mount_preset: MountPreset,
     last_auto_evaded: bool,
+    last_interaction_locked: bool,
     cached_base_panel: Option<RenderedPanel>,
     last_texture_upload: Option<Instant>,
     last_visible_sent: Option<bool>,
@@ -398,7 +433,12 @@ where
             WorkerCommand::UpdateConfig(config) => {
                 if self.config != config {
                     let font_changed = self.config.font_path != config.font_path;
+                    let mount_changed = self.config.mount_preset != config.mount_preset;
                     self.config = config;
+                    if mount_changed {
+                        self.last_auto_evaded = false;
+                        self.last_effective_mount_preset = self.config.mount_preset;
+                    }
                     if font_changed {
                         self.renderer =
                             PanelRenderer::with_font_path(self.config.font_path.as_deref());
@@ -414,7 +454,8 @@ where
                 true
             }
             WorkerCommand::SwitchActivePeer(target_id) => {
-                let (effective_preset, _, _) = self.effective_mount_state();
+                let (effective_preset, _, _) =
+                    self.effective_mount_state(self.last_interaction_locked);
                 let hand = effective_preset.hand_side();
                 let res = self
                     .coordinator
@@ -438,11 +479,21 @@ where
         }
     }
 
-    fn effective_mount_state(&self) -> (MountPreset, bool, u32) {
+    fn effective_mount_state(&self, interaction_locked: bool) -> (MountPreset, bool, u32) {
         let has_conflicts = !self.external_conflicts.is_empty();
-        let auto_evaded = self.config.auto_evade_external
+        let desired_auto_evaded = self.config.auto_evade_external
             && has_conflicts
             && self.config.mount_preset == MountPreset::LeftInnerWrist;
+        // タッチ操作ロック中（ホバー圏内または押下中）は、外部競合検知状態の変化による
+        // 自動退避／自動復帰の装着プリセットワープを抑止し直前の退避状態を維持する。
+        let auto_evaded = if interaction_locked
+            && self.config.auto_evade_external
+            && self.config.mount_preset == MountPreset::LeftInnerWrist
+        {
+            self.last_auto_evaded
+        } else {
+            desired_auto_evaded
+        };
         let effective_preset = if auto_evaded {
             MountPreset::LeftForearm
         } else {
@@ -513,6 +564,7 @@ where
             }
 
             if !self.backend.is_connected() {
+                self.last_interaction_locked = false;
                 let prev_peers = self.last_peer_snapshot.peers.clone();
                 let prev_active = self.last_peer_snapshot.active_app_id.clone();
                 let peer_snap = self
@@ -524,7 +576,7 @@ where
                 self.last_peer_snapshot = peer_snap;
 
                 let (effective_preset, auto_evaded, effective_sort_order) =
-                    self.effective_mount_state();
+                    self.effective_mount_state(false);
                 if let Some(diag_err) = self.update_diagnostics(
                     now,
                     DiagnosticsFrameInput {
@@ -550,7 +602,36 @@ where
 
         let mut frame_error: Option<String> = None;
 
-        // 2. 定期的な外部オーバーレイ（OVR Toolkit / XSOverlay / VRCX 等）干渉プローブ
+        // 2. HMD および両手コントローラ姿勢の取得（タッチ操作ロック先行判定のため先に取得）
+        let tracking = match self.backend.poll_tracking() {
+            Ok(t) => t,
+            Err(e) => {
+                self.external_conflicts.clear();
+                self.last_applied_sort_order = None;
+                self.last_interaction_locked = false;
+                self.last_error = Some(e.to_string());
+                self.backend.disconnect();
+                let _ = self.update_diagnostics(
+                    now,
+                    DiagnosticsFrameInput {
+                        visible: false,
+                        effective_mount_preset: self.config.mount_preset,
+                        auto_evaded: false,
+                        effective_sort_order: self.config.sort_order,
+                        tracking: None,
+                        panel_world: None,
+                        touch_local_pt: None,
+                        watch_metrics: None,
+                        interaction_locked: false,
+                        cursor_pressing: false,
+                    },
+                );
+                self.sync_status_snapshot(false, self.config.mount_preset, false);
+                return;
+            }
+        };
+
+        // 3. 定期的な外部オーバーレイ（OVR Toolkit / XSOverlay / VRCX 等）干渉プローブ
         let should_probe = self
             .last_conflict_probe
             .is_none_or(|t| now.duration_since(t) >= CONFLICT_PROBE_INTERVAL);
@@ -565,9 +646,54 @@ where
             }
         }
 
-        // 3. 自動退避を反映した実効マウント位置・描画順とピア調停の同期
+        let safe_width_m = self.config.sanitized_width_m();
+        let safe_alpha = self.config.sanitized_alpha();
+        let safe_touch = self.config.touch.sanitized();
+        let panel_height_m = safe_width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+
+        // 4. タッチ操作ロック中（ホバー圏内または押下中）かを直前プリセット基準で先行判定し、
+        //    操作中の自動退避／自動復帰によるパネルワープを抑止する。
+        let precheck_interaction_locked = if self.visibility.is_visible() {
+            let prev_preset = self.last_effective_mount_preset;
+            let (prev_mount_pose, prev_touch_pose) = match prev_preset.hand_side() {
+                HandSide::Left => (tracking.left_pose, tracking.right_pose),
+                HandSide::Right => (tracking.right_pose, tracking.left_pose),
+            };
+            if let (Some(m_pose), Some(t_pose)) = (
+                prev_mount_pose.filter(Mat34::is_finite),
+                prev_touch_pose.filter(Mat34::is_finite),
+            ) {
+                let prev_stack_idx = match self.config.coexistence_mode {
+                    CoexistenceMode::ExclusiveTab => 0,
+                    CoexistenceMode::StackedOffset => self.last_peer_snapshot.stack_index,
+                };
+                let prev_rel = compute_mount_matrix(
+                    prev_preset,
+                    &self.config.custom_offset,
+                    prev_stack_idx,
+                    panel_height_m,
+                );
+                let prev_panel_world = m_pose.mul_mat(&prev_rel);
+                let tip_cfg = safe_touch.fingertip_offset_m;
+                let tip_world =
+                    t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
+                let pt = world_point_to_panel_local(
+                    &prev_panel_world,
+                    tip_world,
+                    safe_width_m,
+                    panel_height_m,
+                );
+                is_point_in_interaction_zone(pt, &safe_touch)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // 5. 自動退避を反映した実効マウント位置・描画順とピア調停の同期
         let (effective_mount_preset, auto_evaded, effective_sort_order) =
-            self.effective_mount_state();
+            self.effective_mount_state(precheck_interaction_locked);
         if effective_mount_preset != self.last_effective_mount_preset
             || auto_evaded != self.last_auto_evaded
         {
@@ -584,13 +710,13 @@ where
         }
         self.last_peer_snapshot = peer_snap;
 
-        // 4. オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲・OpenVR フラグ）の反映
+        // 6. オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲・OpenVR フラグ）の反映
         // 失敗時はエラーを記録し、全項目成功するまで次フレームで自動リトライする。
         if self.overlay_props_dirty {
             let props_res = self
                 .backend
-                .set_overlay_width_meters(self.config.width_m)
-                .and_then(|()| self.backend.set_overlay_alpha(self.config.alpha))
+                .set_overlay_width_meters(safe_width_m)
+                .and_then(|()| self.backend.set_overlay_alpha(safe_alpha))
                 .and_then(|()| self.backend.set_overlay_sort_order(effective_sort_order))
                 .and_then(|()| self.backend.set_overlay_input_method_none())
                 .and_then(|()| self.backend.set_overlay_texture_bounds(0.0, 0.0, 1.0, 1.0))
@@ -622,51 +748,23 @@ where
             }
         }
 
-        // 5. HMD および両手コントローラ姿勢の取得
-        let tracking = match self.backend.poll_tracking() {
-            Ok(t) => t,
-            Err(e) => {
-                self.external_conflicts.clear();
-                self.last_applied_sort_order = None;
-                self.last_error = Some(e.to_string());
-                self.backend.disconnect();
-                let _ = self.update_diagnostics(
-                    now,
-                    DiagnosticsFrameInput {
-                        visible: false,
-                        effective_mount_preset: self.config.mount_preset,
-                        auto_evaded: false,
-                        effective_sort_order: self.config.sort_order,
-                        tracking: None,
-                        panel_world: None,
-                        touch_local_pt: None,
-                        watch_metrics: None,
-                        interaction_locked: false,
-                        cursor_pressing: false,
-                    },
-                );
-                self.sync_status_snapshot(false, self.config.mount_preset, false);
-                return;
-            }
-        };
-
         let mount_hand = effective_mount_preset.hand_side();
         let (mount_idx, mount_pose, touch_idx, touch_pose) = match mount_hand {
             HandSide::Left => (
                 tracking.left_controller_index,
-                tracking.left_pose,
+                tracking.left_pose.filter(Mat34::is_finite),
                 tracking.right_controller_index,
-                tracking.right_pose,
+                tracking.right_pose.filter(Mat34::is_finite),
             ),
             HandSide::Right => (
                 tracking.right_controller_index,
-                tracking.right_pose,
+                tracking.right_pose.filter(Mat34::is_finite),
                 tracking.left_controller_index,
-                tracking.left_pose,
+                tracking.left_pose.filter(Mat34::is_finite),
             ),
         };
+        let valid_hmd = tracking.hmd.filter(Mat34::is_finite);
 
-        let panel_height_m = self.config.width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
         let stack_idx = match self.config.coexistence_mode {
             CoexistenceMode::ExclusiveTab => 0,
             CoexistenceMode::StackedOffset => self.last_peer_snapshot.stack_index,
@@ -694,38 +792,40 @@ where
                 frame_error = Some(e.to_string());
             }
             let panel_world = m_pose.mul_mat(&mount_rel);
-            diag_panel_world = Some(panel_world);
+            let valid_panel_world = panel_world.is_finite().then_some(panel_world);
+            diag_panel_world = valid_panel_world;
 
             // 反対手コントローラの仮想指先位置を先に算出し、
             // ホバー圏内または押下中の間はチラ見角度ブレによる非表示を一時ロックする。
-            let touch_local_pt = touch_pose.map(|t_pose| {
-                let tip_cfg = self.config.touch.fingertip_offset_m;
-                let tip_world =
-                    t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
-                world_point_to_panel_local(
-                    &panel_world,
-                    tip_world,
-                    self.config.width_m,
-                    panel_height_m,
-                )
+            let touch_local_pt = valid_panel_world.and_then(|pw| {
+                touch_pose.and_then(|t_pose| {
+                    let tip_cfg = safe_touch.fingertip_offset_m;
+                    let tip_world =
+                        t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
+                    let pt =
+                        world_point_to_panel_local(&pw, tip_world, safe_width_m, panel_height_m);
+                    pt.is_finite().then_some(pt)
+                })
             });
             diag_touch_local = touch_local_pt;
 
             let interaction_locked = self.visibility.is_visible()
-                && touch_local_pt
-                    .is_some_and(|pt| is_point_in_interaction_zone(pt, &self.config.touch));
+                && touch_local_pt.is_some_and(|pt| is_point_in_interaction_zone(pt, &safe_touch));
             diag_interaction_locked = interaction_locked;
 
-            if let Some(hmd) = tracking.hmd.as_ref() {
-                diag_watch_metrics = Some(compute_watch_gesture_metrics(hmd, &panel_world));
+            if let (Some(hmd), Some(pw)) = (valid_hmd.as_ref(), valid_panel_world.as_ref()) {
+                let metrics = compute_watch_gesture_metrics(hmd, pw);
+                if metrics.is_finite() {
+                    diag_watch_metrics = Some(metrics);
+                }
             }
 
             let watch_ok = if !self.config.watch_gesture.enabled {
-                true
-            } else if let Some(hmd) = tracking.hmd.as_ref() {
+                valid_panel_world.is_some()
+            } else if let (Some(hmd), Some(pw)) = (valid_hmd.as_ref(), valid_panel_world.as_ref()) {
                 self.visibility.update_with_interaction_lock(
                     hmd,
-                    &panel_world,
+                    pw,
                     &self.config.watch_gesture,
                     interaction_locked,
                 )
@@ -742,38 +842,35 @@ where
             visible_now = watch_ok && peer_ok;
 
             if visible_now && let Some(local_pt) = touch_local_pt {
-                touch_update = self.touch.update(
-                    Some(local_pt),
-                    &self.last_targets,
-                    &self.config.touch,
-                    true,
-                    now,
-                );
-            } else {
                 touch_update =
                     self.touch
-                        .update(None, &self.last_targets, &self.config.touch, false, now);
+                        .update(Some(local_pt), &self.last_targets, &safe_touch, true, now);
+            } else {
+                touch_update = self
+                    .touch
+                    .update(None, &self.last_targets, &safe_touch, false, now);
             }
         } else {
             // 装着側コントローラがロストした場合はヒステリシス状態をリセットし、
             // 再検出時の誤判定を防ぐ。
             self.visibility.reset();
             self.touch
-                .update(None, &self.last_targets, &self.config.touch, false, now);
+                .update(None, &self.last_targets, &safe_touch, false, now);
         }
+        self.last_interaction_locked = diag_interaction_locked;
 
-        // 6. 物理タッチ発火時のハプティクス & イベント配送
+        // 7. 物理タッチ発火時のハプティクス & イベント配送
         if let Some(triggered_id) = touch_update.triggered_id.as_deref() {
             if let Some(t_idx) = touch_idx {
                 self.backend
-                    .trigger_haptic_pulse(t_idx, self.config.touch.haptic_pulse_us);
+                    .trigger_haptic_pulse(t_idx, safe_touch.haptic_pulse_us);
             }
             self.handle_touch_trigger(triggered_id);
             self.urgent_upload = true;
         }
 
         let (final_effective_preset, final_auto_evaded, final_sort_order) =
-            self.effective_mount_state();
+            self.effective_mount_state(self.last_interaction_locked);
 
         // 7. 視覚変化があればベースキャッシュ＋カーソル合成で再描画・転送
         let hover_changed = self.last_hovered_id != touch_update.hovered_id;
@@ -877,7 +974,7 @@ where
 
     fn handle_touch_trigger(&mut self, target_id: &str) {
         if let Some(peer_id) = target_id.strip_prefix(TARGET_PEER_PREFIX) {
-            let (effective_preset, _, _) = self.effective_mount_state();
+            let (effective_preset, _, _) = self.effective_mount_state(self.last_interaction_locked);
             let hand = effective_preset.hand_side();
             let res = self
                 .coordinator
@@ -900,9 +997,12 @@ where
         }
 
         if target_id == TARGET_MOUNT_CYCLE {
-            let (current_effective, _, _) = self.effective_mount_state();
+            let (current_effective, _, _) =
+                self.effective_mount_state(self.last_interaction_locked);
             let next_preset = current_effective.next();
             self.config.mount_preset = next_preset;
+            self.last_effective_mount_preset = next_preset;
+            self.last_auto_evaded = false;
             self.panel_dirty = true;
             (self.on_event)(OverlayEvent::MountPresetChanged {
                 preset: next_preset,
@@ -917,7 +1017,7 @@ where
 
     /// カーソルを除いた静的部分（背景・タブ・バッジ・ボタン・フッター）を描画する。
     fn render_base_panel(&self) -> RenderedPanel {
-        let (effective_preset, _, _) = self.effective_mount_state();
+        let (effective_preset, _, _) = self.effective_mount_state(self.last_interaction_locked);
         let ctx = RenderContext {
             spec: &self.spec,
             peers: &self.last_peer_snapshot.peers,
@@ -933,7 +1033,7 @@ where
     }
 
     fn render_current_panel(&self) -> RenderedPanel {
-        let (effective_preset, _, _) = self.effective_mount_state();
+        let (effective_preset, _, _) = self.effective_mount_state(self.last_interaction_locked);
         let ctx = RenderContext {
             spec: &self.spec,
             peers: &self.last_peer_snapshot.peers,
@@ -969,18 +1069,27 @@ where
             effective_mount_preset: input.effective_mount_preset,
             auto_evaded: input.auto_evaded,
             effective_sort_order: input.effective_sort_order,
-            hmd_pose: input
-                .tracking
-                .and_then(|t| t.hmd.map(|m| PoseDiagnostics::from_matrix(m.m))),
+            hmd_pose: input.tracking.and_then(|t| {
+                t.hmd
+                    .filter(Mat34::is_finite)
+                    .map(|m| PoseDiagnostics::from_matrix(m.m))
+            }),
             left_controller_index: input.tracking.and_then(|t| t.left_controller_index),
             right_controller_index: input.tracking.and_then(|t| t.right_controller_index),
-            left_controller_pose: input
-                .tracking
-                .and_then(|t| t.left_pose.map(|m| PoseDiagnostics::from_matrix(m.m))),
-            right_controller_pose: input
-                .tracking
-                .and_then(|t| t.right_pose.map(|m| PoseDiagnostics::from_matrix(m.m))),
-            panel_world_pose: input.panel_world.map(|m| PoseDiagnostics::from_matrix(m.m)),
+            left_controller_pose: input.tracking.and_then(|t| {
+                t.left_pose
+                    .filter(Mat34::is_finite)
+                    .map(|m| PoseDiagnostics::from_matrix(m.m))
+            }),
+            right_controller_pose: input.tracking.and_then(|t| {
+                t.right_pose
+                    .filter(Mat34::is_finite)
+                    .map(|m| PoseDiagnostics::from_matrix(m.m))
+            }),
+            panel_world_pose: input
+                .panel_world
+                .filter(Mat34::is_finite)
+                .map(|m| PoseDiagnostics::from_matrix(m.m)),
             touch_local_u: input.touch_local_pt.map(|pt| pt.u),
             touch_local_v: input.touch_local_pt.map(|pt| pt.v),
             touch_depth_m: input.touch_local_pt.map(|pt| pt.depth_m),
@@ -1071,6 +1180,14 @@ struct DiagnosticsFrameInput<'a> {
 }
 
 fn append_diagnostics_log(raw_path: &str, diag: &OverlayDiagnostics) -> Result<(), OverlayError> {
+    append_diagnostics_log_with_limit(raw_path, diag, MAX_DIAGNOSTICS_LOG_BYTES)
+}
+
+fn append_diagnostics_log_with_limit(
+    raw_path: &str,
+    diag: &OverlayDiagnostics,
+    max_bytes: u64,
+) -> Result<(), OverlayError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -1078,6 +1195,11 @@ fn append_diagnostics_log(raw_path: &str, diag: &OverlayDiagnostics) -> Result<(
     if trimmed.contains('\0') {
         return Err(OverlayError::Manager(
             "診断ログパスに NUL 文字は使用できません".to_string(),
+        ));
+    }
+    if is_unc_path(trimmed) {
+        return Err(OverlayError::Manager(
+            "診断ログパスに UNC ネットワークパスは使用できません".to_string(),
         ));
     }
 
@@ -1088,25 +1210,64 @@ fn append_diagnostics_log(raw_path: &str, diag: &OverlayDiagnostics) -> Result<(
         ));
     }
 
+    let ext = path.extension().and_then(|e| e.to_str());
+    let is_jsonl = ext.is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    let is_log = ext.is_some_and(|e| e.eq_ignore_ascii_case("log"));
+    if !is_jsonl && !is_log {
+        return Err(OverlayError::Manager(
+            "診断ログパスの拡張子は .log または .jsonl のみ許可されています".to_string(),
+        ));
+    }
+
+    // 既存対象が存在する場合、シンボリックリンクおよび非通常ファイルを拒否する
+    let existing_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(OverlayError::Manager(
+                    "診断ログパスにシンボリックリンクは使用できません".to_string(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(OverlayError::Manager(
+                    "診断ログパスは通常ファイルである必要があります".to_string(),
+                ));
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(OverlayError::Io(e)),
+    };
+
+    if let Some(meta) = existing_meta
+        && meta.len() >= max_bytes
+    {
+        // ローテーション／切り詰め前に先頭行を検査し、無関係ファイル破壊を完全防止する
+        if !is_toolkit_vr_diagnostics_log_file(path, is_jsonl) {
+            return Err(OverlayError::Manager(
+                "既存のログファイルが toolkit-vr の診断ログ形式ではないためローテーションおよび書込をスキップしました".to_string(),
+            ));
+        }
+
+        let backup = Path::new(&format!("{trimmed}.old")).to_path_buf();
+        if let Ok(backup_meta) = fs::symlink_metadata(&backup)
+            && backup_meta.file_type().is_symlink()
+        {
+            return Err(OverlayError::Manager(
+                "診断ログのローテーション先（.old）がシンボリックリンクのため処理を中止しました"
+                    .to_string(),
+            ));
+        }
+        if fs::rename(path, &backup).is_err() {
+            let _ = OpenOptions::new().write(true).truncate(true).open(path);
+        }
+    }
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
 
-    if let Ok(meta) = fs::metadata(path)
-        && meta.len() >= MAX_DIAGNOSTICS_LOG_BYTES
-    {
-        let backup = Path::new(&format!("{trimmed}.old")).to_path_buf();
-        if fs::rename(path, &backup).is_err() {
-            let _ = OpenOptions::new().write(true).truncate(true).open(path);
-        }
-    }
-
-    let is_jsonl = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
     let line = if is_jsonl {
         serde_json::to_string(diag)?
     } else {
@@ -1118,10 +1279,93 @@ fn append_diagnostics_log(raw_path: &str, diag: &OverlayDiagnostics) -> Result<(
     Ok(())
 }
 
+/// パス文字列が UNC パス（`\\` / `//` / `\\?\UNC\` 等）かどうかを判定する。
+fn is_unc_path(trimmed: &str) -> bool {
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    Path::new(trimmed).components().any(|c| {
+        matches!(
+            c,
+            Component::Prefix(prefix)
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    })
+}
+
+/// 既存ファイルの先頭 1 行（先頭 512 バイト以内）が `toolkit-vr` の診断ログ形式か検証する。
+fn is_toolkit_vr_diagnostics_log_file(path: &Path, is_jsonl: bool) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(DIAGNOSTICS_HEADER_PROBE_BYTES as usize);
+    if file
+        .take(DIAGNOSTICS_HEADER_PROBE_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    let line_end = buf
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(buf.len());
+    let Ok(first_line) = std::str::from_utf8(&buf[..line_end]) else {
+        return false;
+    };
+    is_toolkit_vr_diagnostics_header_line(first_line, is_jsonl)
+}
+
+fn is_toolkit_vr_diagnostics_header_line(first_line: &str, is_jsonl: bool) -> bool {
+    let line = first_line.trim_start_matches('\u{feff}').trim();
+    if line.is_empty() {
+        return false;
+    }
+    if looks_like_toolkit_vr_jsonl(line) {
+        return true;
+    }
+    !is_jsonl && looks_like_toolkit_vr_text_log(line)
+}
+
+fn looks_like_toolkit_vr_jsonl(line: &str) -> bool {
+    if !line.starts_with('{') {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    let has_timestamp = lower.contains("\"timestamp");
+    let has_diag_key = lower.contains("\"diagnostics")
+        || lower.contains("pose\"")
+        || lower.contains("\"pose")
+        || lower.contains("\"steamvrconnected\"")
+        || lower.contains("\"effectivemountpreset\"")
+        || lower.contains("\"configuredmountpreset\"")
+        || lower.contains("\"watchdistancem\"")
+        || lower.contains("\"autoevaded\"");
+    has_timestamp && has_diag_key
+}
+
+fn looks_like_toolkit_vr_text_log(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some((ts, body)) = rest.split_once("] ") else {
+        return false;
+    };
+    !ts.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && body.contains("conn=")
+        && body.contains("mount=")
+}
+
 fn cursor_moved_enough(prev: Option<(f32, f32)>, next: Option<(f32, f32)>) -> bool {
     match (prev, next) {
         (None, None) => false,
-        (Some((pu, pv)), Some((nu, nv))) => (pu - nu).abs() > 0.008 || (pv - nv).abs() > 0.008,
+        (Some((pu, pv)), Some((nu, nv))) => {
+            if !pu.is_finite() || !pv.is_finite() || !nu.is_finite() || !nv.is_finite() {
+                return false;
+            }
+            (pu - nu).abs() > 0.008 || (pv - nv).abs() > 0.008
+        }
         _ => true,
     }
 }
@@ -1438,6 +1682,7 @@ mod tests {
             last_applied_sort_order: None,
             last_effective_mount_preset: initial_mount_preset,
             last_auto_evaded: false,
+            last_interaction_locked: false,
             cached_base_panel: None,
             last_texture_upload: None,
             last_visible_sent: None,
@@ -1830,5 +2075,378 @@ mod tests {
         handle.stop();
         assert!(handle.diagnostics().is_none());
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    fn sample_diagnostics() -> OverlayDiagnostics {
+        let mut diag = OverlayDiagnostics {
+            timestamp_unix_ms: 1_733_560_000_999,
+            steamvr_connected: true,
+            backend_name: "MockBackend".to_string(),
+            visible: true,
+            configured_mount_preset: MountPreset::LeftInnerWrist,
+            effective_mount_preset: MountPreset::LeftForearm,
+            auto_evaded: true,
+            effective_sort_order: 250,
+            hmd_pose: Some(PoseDiagnostics::from_matrix(Mat34::identity().m)),
+            left_controller_index: Some(1),
+            right_controller_index: Some(2),
+            left_controller_pose: None,
+            right_controller_pose: None,
+            panel_world_pose: None,
+            touch_local_u: Some(0.5),
+            touch_local_v: Some(0.5),
+            touch_depth_m: Some(0.01),
+            interaction_locked: false,
+            cursor_pressing: false,
+            hovered_button_id: None,
+            watch_distance_m: Some(0.4),
+            watch_normal_angle_deg: Some(10.0),
+            watch_gaze_angle_deg: Some(8.0),
+            external_conflicts: Vec::new(),
+            peers: Vec::new(),
+            is_active_peer: true,
+            active_peer_id: Some("test-app".to_string()),
+            stack_index: 0,
+            summary: String::new(),
+        };
+        diag.summary = diag.format_summary();
+        diag
+    }
+
+    #[test]
+    fn diagnostics_log_rejects_unc_paths_disallowed_extensions_and_symlinks() {
+        let diag = sample_diagnostics();
+        let test_dir =
+            std::env::temp_dir().join(format!("toolkit_vr_diag_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).expect("create test dir");
+
+        // UNC パス拒否
+        for unc in [
+            r"\\server\share\diag.jsonl",
+            "//server/share/diag.jsonl",
+            r"\\?\UNC\server\share\diag.log",
+        ] {
+            let err = append_diagnostics_log(unc, &diag).expect_err("UNC must be rejected");
+            assert!(err.to_string().contains("UNC"), "unexpected err: {err}");
+        }
+
+        // .log / .jsonl 以外の拡張子拒否
+        for bad_name in ["diag.txt", "diag.exe", "diag.json", "diag_no_ext"] {
+            let p = test_dir.join(bad_name);
+            let err = append_diagnostics_log(&p.to_string_lossy(), &diag)
+                .expect_err("disallowed extension must be rejected");
+            assert!(err.to_string().contains("拡張子"), "unexpected err: {err}");
+            assert!(!p.exists(), "disallowed path must not be created");
+        }
+
+        // 大文字拡張子 (.LOG / .JSONL) は許可
+        let upper_log = test_dir.join("UPPER.LOG");
+        let upper_jsonl = test_dir.join("UPPER.JSONL");
+        append_diagnostics_log(&upper_log.to_string_lossy(), &diag).expect("upper .LOG ok");
+        append_diagnostics_log(&upper_jsonl.to_string_lossy(), &diag).expect("upper .JSONL ok");
+        assert!(upper_log.exists());
+        assert!(upper_jsonl.exists());
+
+        // シンボリックリンク拒否（OS 権限でシンボリックリンクを作成できる環境で検証）
+        let real_file = test_dir.join("real_target.jsonl");
+        fs::write(&real_file, "initial\n").expect("write real file");
+        let link_path = test_dir.join("link.jsonl");
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&real_file, &link_path);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&real_file, &link_path);
+        if symlink_res.is_ok() {
+            let err = append_diagnostics_log(&link_path.to_string_lossy(), &diag)
+                .expect_err("symlink must be rejected");
+            assert!(
+                err.to_string().contains("シンボリックリンク"),
+                "unexpected err: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&real_file).expect("read real file"),
+                "initial\n"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn diagnostics_log_protects_unrelated_large_files_from_rotation_or_truncation() {
+        let diag = sample_diagnostics();
+        let test_dir =
+            std::env::temp_dir().join(format!("toolkit_vr_diag_rot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).expect("create test dir");
+
+        // 1. 10MB 超の無関係 JSONL ファイル: .old リネームも truncate も追記も一切行わないこと
+        let unrelated_jsonl = test_dir.join("unrelated.jsonl");
+        {
+            let mut f = File::create(&unrelated_jsonl).expect("create unrelated jsonl");
+            writeln!(f, r#"{{"userSecret":"do-not-touch","count":42}}"#).expect("write header");
+            f.set_len(MAX_DIAGNOSTICS_LOG_BYTES + 1024)
+                .expect("grow file over 10MB");
+        }
+        let orig_len = fs::metadata(&unrelated_jsonl).expect("meta").len();
+        let err = append_diagnostics_log(&unrelated_jsonl.to_string_lossy(), &diag)
+            .expect_err("unrelated 10MB+ jsonl must be skipped safely");
+        assert!(err.to_string().contains("スキップ"));
+        let unrelated_old =
+            Path::new(&format!("{}.old", unrelated_jsonl.to_string_lossy())).to_path_buf();
+        assert!(!unrelated_old.exists(), ".old must not be created");
+        assert_eq!(
+            fs::metadata(&unrelated_jsonl).expect("meta after").len(),
+            orig_len,
+            "unrelated file must not be truncated or appended"
+        );
+
+        // 2. 10MB 超の無関係テキスト .log ファイル: 同様に保護されること
+        let unrelated_log = test_dir.join("unrelated.log");
+        {
+            let mut f = File::create(&unrelated_log).expect("create unrelated log");
+            writeln!(f, "2026-12-07 INFO OtherApplication started").expect("write header");
+            f.set_len(MAX_DIAGNOSTICS_LOG_BYTES + 1024)
+                .expect("grow file over 10MB");
+        }
+        let orig_log_len = fs::metadata(&unrelated_log).expect("meta").len();
+        append_diagnostics_log(&unrelated_log.to_string_lossy(), &diag)
+            .expect_err("unrelated 10MB+ log must be skipped safely");
+        let unrelated_log_old =
+            Path::new(&format!("{}.old", unrelated_log.to_string_lossy())).to_path_buf();
+        assert!(!unrelated_log_old.exists());
+        assert_eq!(
+            fs::metadata(&unrelated_log).expect("meta after").len(),
+            orig_log_len
+        );
+
+        // 3. 10MB 超の正規 toolkit-vr JSONL ログは正常に .old へローテーションされること
+        let valid_jsonl = test_dir.join("valid.jsonl");
+        {
+            let mut f = File::create(&valid_jsonl).expect("create valid jsonl");
+            writeln!(f, "{}", serde_json::to_string(&diag).expect("serialize"))
+                .expect("write valid header");
+            f.set_len(MAX_DIAGNOSTICS_LOG_BYTES + 1024)
+                .expect("grow valid file over 10MB");
+        }
+        append_diagnostics_log(&valid_jsonl.to_string_lossy(), &diag)
+            .expect("valid toolkit-vr jsonl must rotate and write");
+        let valid_old = Path::new(&format!("{}.old", valid_jsonl.to_string_lossy())).to_path_buf();
+        assert!(valid_old.exists(), "valid log should be rotated to .old");
+        let new_content = fs::read_to_string(&valid_jsonl).expect("read rotated fresh log");
+        let parsed: OverlayDiagnostics =
+            serde_json::from_str(new_content.lines().next().expect("line")).expect("parse");
+        assert_eq!(parsed.timestamp_unix_ms, diag.timestamp_unix_ms);
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn external_conflict_auto_evade_is_suppressed_while_interaction_locked() {
+        let mut config = OverlayConfig {
+            sort_order: 50,
+            mount_preset: MountPreset::LeftInnerWrist,
+            auto_evade_external: true,
+            evade_sort_order_boost: 200,
+            ..OverlayConfig::default()
+        };
+        config.touch.fingertip_offset_m = [0.0, 0.0, 0.0];
+
+        let left_pose =
+            Mat34::from_translation_euler_deg(Vec3::new(0.0, 1.38, -0.35), 0.0, -90.0, 0.0);
+        let panel_h = config.width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+        let custom_offset = config.custom_offset;
+        let hover_pose_for = |preset: MountPreset, depth_m: f32| {
+            let rel = compute_mount_matrix(preset, &custom_offset, 0, panel_h);
+            let panel_world = left_pose.mul_mat(&rel);
+            let p = panel_world.transform_point(Vec3::new(0.0, 0.0, depth_m));
+            Mat34::from_translation(p.x, p.y, p.z)
+        };
+
+        // 初期状態: 外部競合なし、腕時計を覗き込んで表示中、右手は LeftInnerWrist パネル 2cm 手前（ホバー圏内）
+        let tracking = TrackingSnapshot {
+            hmd: Some(Mat34::from_translation(0.0, 1.60, 0.0)),
+            left_controller_index: Some(1),
+            right_controller_index: Some(2),
+            left_pose: Some(left_pose),
+            right_pose: Some(hover_pose_for(MountPreset::LeftInnerWrist, 0.02)),
+        };
+        let (mut worker, test_dir) =
+            make_test_worker("warp_lock", config, MockBackend::new(tracking));
+        let t0 = Instant::now();
+
+        // 1 フレーム目: 表示状態になり interaction_locked = true へ入る準備
+        worker.step_frame(t0);
+        assert!(worker.visibility.is_visible());
+        assert_eq!(
+            worker.last_status.effective_mount_preset,
+            MountPreset::LeftInnerWrist
+        );
+        assert!(!worker.last_status.auto_evaded);
+
+        // 2 フレーム目: タッチホバー中に外部競合が出現しても LeftForearm へワープしないこと
+        worker.backend.external_conflicts = vec!["OVR Toolkit".to_string()];
+        worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL + Duration::from_millis(20));
+        assert!(worker.last_interaction_locked);
+        assert_eq!(
+            worker.last_status.effective_mount_preset,
+            MountPreset::LeftInnerWrist
+        );
+        assert!(!worker.last_status.auto_evaded);
+
+        // 3 フレーム目: 指をホバー圏外（15cm 手前）へ離すと自動退避が適用されること
+        worker.backend.tracking.right_pose =
+            Some(hover_pose_for(MountPreset::LeftInnerWrist, 0.15));
+        worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL + Duration::from_millis(40));
+        assert!(!worker.last_interaction_locked);
+        assert_eq!(
+            worker.last_status.effective_mount_preset,
+            MountPreset::LeftForearm
+        );
+        assert!(worker.last_status.auto_evaded);
+
+        // 4 フレーム目: LeftForearm 上でホバー中に外部競合が消えてもワープ復帰しないこと
+        worker.backend.tracking.right_pose = Some(hover_pose_for(MountPreset::LeftForearm, 0.02));
+        worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL + Duration::from_millis(60));
+        assert!(worker.last_interaction_locked);
+
+        worker.backend.external_conflicts.clear();
+        worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL * 2 + Duration::from_millis(80));
+        assert_eq!(
+            worker.last_status.effective_mount_preset,
+            MountPreset::LeftForearm
+        );
+        assert!(worker.last_status.auto_evaded);
+
+        // 5 フレーム目: 指を離すと LeftInnerWrist へ安全復帰すること
+        worker.backend.tracking.right_pose = Some(hover_pose_for(MountPreset::LeftForearm, 0.15));
+        worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL * 2 + Duration::from_millis(100));
+        assert_eq!(
+            worker.last_status.effective_mount_preset,
+            MountPreset::LeftInnerWrist
+        );
+        assert!(!worker.last_status.auto_evaded);
+
+        worker.coordinator.cleanup();
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    /// ワーカースレッド内パニック時の RAII ガード動作検証用バックエンド。
+    struct PanicOnPollBackend;
+
+    impl OverlayBackend for PanicOnPollBackend {
+        fn backend_name(&self) -> String {
+            "PanicOnPollBackend".to_string()
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn try_connect(&mut self, _dll_override: Option<&str>) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn disconnect(&mut self) {}
+
+        fn ensure_overlay(&mut self, _key: &str, _name: &str) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn poll_tracking(&mut self) -> Result<TrackingSnapshot, OverlayError> {
+            panic!("simulated worker thread panic for RAII guard test");
+        }
+
+        fn set_overlay_transform_relative(
+            &mut self,
+            _device_index: u32,
+            _transform: &Mat34,
+        ) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_width_meters(&mut self, _width_m: f32) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_alpha(&mut self, _alpha: f32) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_sort_order(&mut self, _sort_order: u32) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_visible(&mut self, _visible: bool) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn upload_rgba_texture(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _rgba: &[u8],
+        ) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn trigger_haptic_pulse(&mut self, _device_index: u32, _duration_us: u16) {}
+
+        fn detect_external_overlays(&mut self, _extra_keys: &[String]) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn worker_panic_resets_running_flag_via_raii_guard() {
+        let test_dir =
+            std::env::temp_dir().join(format!("toolkit_vr_panic_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&test_dir);
+
+        let identity = AppIdentity {
+            app_id: "panic-guard-app".to_string(),
+            display_name: "Panic Guard".to_string(),
+            short_label: "Guard".to_string(),
+            accent_hex: "#006494".to_string(),
+        };
+        let spec = PanelSpec {
+            title: "Guard".to_string(),
+            subtitle: "Test".to_string(),
+            accent_hex: "#006494".to_string(),
+            badges: Vec::new(),
+            buttons: Vec::new(),
+            footer_note: None,
+        };
+        let config = OverlayConfig {
+            peer_dir: Some(test_dir.to_string_lossy().to_string()),
+            ..OverlayConfig::default()
+        };
+
+        let handle = VrOverlayManager::start_with_backend(
+            identity,
+            spec,
+            config,
+            PanicOnPollBackend,
+            |_| {},
+        )
+        .expect("start worker");
+
+        // パニック巻き戻しにより RunningResetGuard::drop が実行され running=false になること
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.status().running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let status = handle.status();
+        assert!(
+            !status.running,
+            "running flag must be reset to false after worker panic"
+        );
+        assert!(!status.steamvr_connected);
+        assert!(!status.visible);
+        assert!(handle.diagnostics().is_none());
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }

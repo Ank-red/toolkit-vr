@@ -21,6 +21,11 @@ pub const PANEL_WIDTH: u32 = 512;
 /// オーバーレイパネル縦解像度 [px]。
 pub const PANEL_HEIGHT: u32 = 640;
 
+/// 下部システムバーの開始 Y 座標 [px]。
+const BOTTOM_BAR_Y: i32 = 564;
+/// アクションボタン群下端と下部システムバー上端の最小余白 [px]。
+const BUTTON_BOTTOM_MARGIN: i32 = 12;
+
 /// 内部ターゲット ID: ピア切替タブのプレフィックス。
 pub const TARGET_PEER_PREFIX: &str = "__toolkit_vr_peer:";
 /// 内部ターゲット ID: 共存モード（タブ切替 / 並列表示）のトグル。
@@ -150,8 +155,7 @@ impl PanelRenderer {
         }
 
         // 4. アクションボタン群（下部システムバー上端まで均等配置）
-        let bottom_bar_y = 564;
-        let available_h = (bottom_bar_y - 12 - cursor_y).max(60);
+        let available_h = (BOTTOM_BAR_Y - BUTTON_BOTTOM_MARGIN - cursor_y).max(0);
         self.draw_buttons(
             &mut canvas,
             ctx,
@@ -162,7 +166,7 @@ impl PanelRenderer {
         );
 
         // 5. 下部システムバー（装着プリセット切替 + 外部競合/状態表示）
-        self.draw_bottom_bar(&mut canvas, ctx, bottom_bar_y, &mut targets);
+        self.draw_bottom_bar(&mut canvas, ctx, BOTTOM_BAR_Y, &mut targets);
 
         // 6. 指先カーソルレティクル（最前面）
         if let Some((u, v)) = ctx.cursor_uv {
@@ -411,14 +415,37 @@ impl PanelRenderer {
         targets: &mut Vec<TouchTarget>,
     ) {
         let buttons = &ctx.spec.buttons;
-        if buttons.is_empty() {
+        if buttons.is_empty() || available_h <= 0 {
             return;
         }
         let count = buttons.len().min(5);
-        let gap = 10;
-        let raw_h = (available_h - gap * (count as i32 - 1)) / count as i32;
-        let btn_h = raw_h.clamp(52, 82);
+        let count_i32 = count as i32;
+        let gaps = count_i32 - 1;
+        let mut gap = if gaps > 0 { 10 } else { 0 };
+        if gaps > 0 {
+            for (candidate_gap, min_btn_h) in [(10, 48), (6, 36), (4, 24), (2, 12), (0, 1)] {
+                gap = candidate_gap;
+                let h = (available_h - candidate_gap * gaps) / count_i32;
+                if h >= min_btn_h {
+                    break;
+                }
+            }
+            while gap > 0 && gap * gaps >= available_h {
+                gap -= 1;
+            }
+        }
+        let raw_h = (available_h - gap * gaps) / count_i32;
+        let btn_h = raw_h.min(82);
+        if btn_h <= 0 {
+            return;
+        }
         let btn_w = 464;
+        let radius = if btn_h >= 48 {
+            14
+        } else {
+            (btn_h / 4).clamp(6, 12)
+        };
+        let dot_r = if btn_h >= 44 { 6 } else { 5 };
 
         for (i, btn) in buttons.iter().take(count).enumerate() {
             let x = 24;
@@ -436,7 +463,7 @@ impl PanelRenderer {
                 ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 185)
             };
 
-            canvas.fill_rounded_rect(x, y, btn_w, btn_h, 14, bg);
+            canvas.fill_rounded_rect(x, y, btn_w, btn_h, radius, bg);
 
             let border = if is_hovered {
                 ColorRgba::rgb(224, 242, 254)
@@ -446,7 +473,7 @@ impl PanelRenderer {
                 ColorRgba::rgba(255, 255, 255, 55)
             };
             let border_w = if is_hovered { 3 } else { 1 };
-            canvas.stroke_rounded_rect(x, y, btn_w, btn_h, 14, border_w, border);
+            canvas.stroke_rounded_rect(x, y, btn_w, btn_h, radius, border_w, border);
 
             // 左側の状態インジケータドット
             let indicator_col = if !btn.enabled {
@@ -456,7 +483,7 @@ impl PanelRenderer {
             } else {
                 ColorRgba::rgba(226, 232, 240, 170)
             };
-            canvas.fill_circle(x + 22, y + btn_h / 2, 6, indicator_col);
+            canvas.fill_circle(x + 22, y + btn_h / 2, dot_r, indicator_col);
 
             let text_col = if btn.enabled {
                 ColorRgba::rgb(248, 250, 252)
@@ -464,14 +491,21 @@ impl PanelRenderer {
                 ColorRgba::rgb(148, 163, 184)
             };
 
-            if let Some(sub) = btn.sub_label.as_deref() {
-                let top_pad = ((btn_h - 42) / 2).max(6);
+            if let Some(sub) = btn.sub_label.as_deref()
+                && btn_h >= 38
+            {
+                let (label_px, sub_px, line_gap, block_h) = if btn_h >= 54 {
+                    (20.0, 14.0, 24, 42)
+                } else {
+                    (16.0, 12.0, 18, 32)
+                };
+                let top_pad = ((btn_h - block_h) / 2).max(3);
                 self.draw_text(
                     canvas,
                     &btn.label,
                     x + 40,
                     y + top_pad,
-                    20.0,
+                    label_px,
                     (btn_w - 56) as f32,
                     text_col,
                 );
@@ -479,19 +513,24 @@ impl PanelRenderer {
                     canvas,
                     sub,
                     x + 40,
-                    y + top_pad + 24,
-                    14.0,
+                    y + top_pad + line_gap,
+                    sub_px,
                     (btn_w - 56) as f32,
                     ColorRgba::rgba(226, 232, 240, 210),
                 );
             } else {
-                let top_pad = ((btn_h - 22) / 2).max(10);
+                let label_px = if btn_h >= 50 {
+                    21.0
+                } else {
+                    (btn_h as f32 * 0.46).clamp(11.0, 19.0)
+                };
+                let top_pad = ((btn_h - label_px.round() as i32) / 2).max(3);
                 self.draw_text(
                     canvas,
                     &btn.label,
                     x + 40,
                     y + top_pad,
-                    21.0,
+                    label_px,
                     (btn_w - 56) as f32,
                     text_col,
                 );
@@ -595,16 +634,26 @@ impl PanelRenderer {
         if let Some(font) = self.active_font() {
             draw_text_fontdue(canvas, font, text, x, y, px, max_width, color);
         } else {
-            let scale = (px / 9.0).round().max(1.0) as i32;
-            draw_text_fallback_ascii(canvas, text, x, y, scale, color);
+            let safe_px = if px.is_finite() { px } else { 14.0 };
+            let scale = (safe_px / 9.0).round().clamp(1.0, 8.0) as i32;
+            draw_text_fallback_ascii(canvas, text, x, y, scale, max_width, color);
         }
     }
 }
 
 /// キャンバス最前面に指先カーソルレティクルを描画する。
 fn draw_cursor_reticle(canvas: &mut Canvas, u: f32, v: f32, pressing: bool) {
-    let cx = (u * canvas.width as f32).round() as i32;
-    let cy = (v * canvas.height as f32).round() as i32;
+    if !u.is_finite() || !v.is_finite() || canvas.width == 0 || canvas.height == 0 {
+        return;
+    }
+    let max_x = (canvas.width.saturating_sub(1)) as f32;
+    let max_y = (canvas.height.saturating_sub(1)) as f32;
+    let cx = (u.clamp(0.0, 1.0) * canvas.width as f32)
+        .round()
+        .clamp(0.0, max_x) as i32;
+    let cy = (v.clamp(0.0, 1.0) * canvas.height as f32)
+        .round()
+        .clamp(0.0, max_y) as i32;
     let (ring_r, ring_col, core_col) = if pressing {
         (
             11,
@@ -770,6 +819,57 @@ fn load_system_font() -> Option<Font> {
     None
 }
 
+/// 文字列が `max_width` を超える場合、末尾に省略記号（`…` 等）を付与して収まる範囲へ切り詰める。
+fn truncate_text_with_ellipsis<F>(
+    text: &str,
+    max_width: f32,
+    ellipsis: &str,
+    mut char_width: F,
+) -> String
+where
+    F: FnMut(char) -> f32,
+{
+    if !max_width.is_finite() || max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+
+    let mut total_w = 0.0_f32;
+    let mut widths: Vec<(char, f32)> = Vec::new();
+    for ch in text.chars() {
+        let w = char_width(ch);
+        let safe_w = if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+        total_w += safe_w;
+        widths.push((ch, safe_w));
+    }
+    if total_w <= max_width {
+        return text.to_string();
+    }
+
+    let ellipsis_w: f32 = ellipsis
+        .chars()
+        .map(|ch| {
+            let w = char_width(ch);
+            if w.is_finite() && w >= 0.0 { w } else { 0.0 }
+        })
+        .sum();
+    if ellipsis_w > max_width {
+        return String::new();
+    }
+
+    let limit = max_width - ellipsis_w;
+    let mut out = String::new();
+    let mut used = 0.0_f32;
+    for (ch, w) in widths {
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 /// `fontdue` で UTF-8 文字列を描画する。
 #[allow(clippy::too_many_arguments)]
 fn draw_text_fontdue(
@@ -782,15 +882,30 @@ fn draw_text_fontdue(
     max_width: f32,
     color: ColorRgba,
 ) {
+    if !px.is_finite() || px <= 0.0 || !max_width.is_finite() || max_width <= 0.0 {
+        return;
+    }
+    let ellipsis = if font.lookup_glyph_index('…') != 0 {
+        "…"
+    } else {
+        "..."
+    };
+    let fitted = truncate_text_with_ellipsis(text, max_width, ellipsis, |ch| {
+        font.metrics(ch, px).advance_width
+    });
+    if fitted.is_empty() {
+        return;
+    }
+
     let ascent = font
         .horizontal_line_metrics(px)
         .map(|m| m.ascent)
         .unwrap_or(px * 0.82);
     let baseline_y = y as f32 + ascent;
     let mut pen_x = x as f32;
-    let right_limit = x as f32 + max_width;
+    let right_limit = x as f32 + max_width + 0.5;
 
-    for ch in text.chars() {
+    for ch in fitted.chars() {
         let (metrics, bitmap) = font.rasterize(ch, px);
         if pen_x + metrics.advance_width > right_limit {
             break;
@@ -806,8 +921,8 @@ fn draw_text_fontdue(
                 }
                 let a = ((color.a as u16 * cov as u16) / 255) as u8;
                 canvas.blend_pixel(
-                    gx + col as i32,
-                    gy + row as i32,
+                    gx.saturating_add(col as i32),
+                    gy.saturating_add(row as i32),
                     ColorRgba::rgba(color.r, color.g, color.b, a),
                 );
             }
@@ -823,15 +938,29 @@ fn draw_text_fallback_ascii(
     x: i32,
     y: i32,
     scale: i32,
+    max_width: f32,
     color: ColorRgba,
 ) {
     let step = (scale * 6).max(6);
-    for (idx, ch) in text.chars().take(24).enumerate() {
+    let fitted = truncate_text_with_ellipsis(text, max_width, "…", |_| step as f32);
+    for (idx, ch) in fitted.chars().enumerate() {
         if ch.is_whitespace() {
             continue;
         }
-        let cx = x + idx as i32 * step;
-        canvas.fill_rect(cx, y + scale, (scale * 4).max(3), (scale * 5).max(4), color);
+        let cx = x.saturating_add((idx as i32).saturating_mul(step));
+        if ch == '…' {
+            let dot_y = y.saturating_add((scale * 4).max(3));
+            canvas.fill_rect(cx, dot_y, scale.max(2), scale.max(2), color);
+            canvas.fill_rect(
+                cx.saturating_add(scale.max(2) + 1),
+                dot_y,
+                scale.max(2),
+                scale.max(2),
+                color,
+            );
+        } else {
+            canvas.fill_rect(cx, y + scale, (scale * 4).max(3), (scale * 5).max(4), color);
+        }
     }
 }
 
@@ -941,7 +1070,7 @@ impl Canvas {
         for dy in -radius..=radius {
             for dx in -radius..=radius {
                 if dx * dx + dy * dy <= r2 {
-                    self.blend_pixel(cx + dx, cy + dy, color);
+                    self.blend_pixel(cx.saturating_add(dx), cy.saturating_add(dy), color);
                 }
             }
         }
@@ -955,7 +1084,7 @@ impl Canvas {
             for dx in -radius..=radius {
                 let d2 = dx * dx + dy * dy;
                 if d2 <= outer2 && d2 >= inner2 {
-                    self.blend_pixel(cx + dx, cy + dy, color);
+                    self.blend_pixel(cx.saturating_add(dx), cy.saturating_add(dy), color);
                 }
             }
         }
@@ -1090,6 +1219,177 @@ mod tests {
             let (metrics, bitmap) = font.rasterize('町', 24.0);
             assert!(metrics.width > 0 && metrics.height > 0);
             assert!(!bitmap.is_empty());
+        }
+    }
+
+    #[test]
+    fn buttons_never_overflow_bottom_bar_with_peer_tabs_three_badge_rows_and_five_buttons() {
+        let renderer = PanelRenderer::new();
+        let spec = PanelSpec {
+            title: "非常に長いアプリケーションタイトルの表示省略テスト".to_string(),
+            subtitle: "20261207_session_overflow_check".to_string(),
+            accent_hex: "#006494".to_string(),
+            badges: (0..6)
+                .map(|i| StatusBadge {
+                    label: format!("項目{i}"),
+                    value: format!("値 {i} / 非常に長いステータス値"),
+                    tone: BadgeTone::Info,
+                })
+                .collect(),
+            buttons: (0..5)
+                .map(|i| OverlayButton {
+                    id: format!("btn_{i}"),
+                    label: format!("アクションボタン {i} の長いラベル"),
+                    sub_label: if i % 2 == 0 {
+                        Some(format!("補足テキスト {i}"))
+                    } else {
+                        None
+                    },
+                    style: ButtonStyle::Primary,
+                    active: i == 0,
+                    enabled: true,
+                })
+                .collect(),
+            footer_note: Some("非常に長いフッター補足メッセージの表示テスト".to_string()),
+        };
+        let peers = vec![
+            PeerInfo {
+                app_id: "app-alpha".to_string(),
+                display_name: "Alpha".to_string(),
+                short_label: "AlphaLongName".to_string(),
+                accent_hex: "#006494".to_string(),
+                hand: HandSide::Left,
+                mount_preset: MountPreset::LeftInnerWrist,
+                pid: 100,
+                updated_at_ms: 1,
+            },
+            PeerInfo {
+                app_id: "app-beta".to_string(),
+                display_name: "Beta".to_string(),
+                short_label: "BetaLongName".to_string(),
+                accent_hex: "#15803d".to_string(),
+                hand: HandSide::Left,
+                mount_preset: MountPreset::LeftInnerWrist,
+                pid: 200,
+                updated_at_ms: 1,
+            },
+        ];
+
+        let panel = renderer.render(&RenderContext {
+            spec: &spec,
+            peers: &peers,
+            active_peer_id: Some("app-alpha"),
+            mount_preset: MountPreset::LeftInnerWrist,
+            coexistence_mode: CoexistenceMode::ExclusiveTab,
+            external_conflicts: &[],
+            hovered_id: None,
+            cursor_uv: None,
+            cursor_pressing: false,
+        });
+
+        let bottom_target = panel
+            .targets
+            .iter()
+            .find(|t| t.id == TARGET_MOUNT_CYCLE)
+            .expect("bottom mount target");
+
+        let btn_targets: Vec<&TouchTarget> = (0..5)
+            .map(|i| {
+                let id = format!("btn_{i}");
+                panel
+                    .targets
+                    .iter()
+                    .find(|t| t.id == id)
+                    .expect("button target must exist")
+            })
+            .collect();
+
+        let max_allowed_v = (BOTTOM_BAR_Y - BUTTON_BOTTOM_MARGIN) as f32 / PANEL_HEIGHT as f32;
+        for (idx, t) in btn_targets.iter().enumerate() {
+            assert!(t.v_min < t.v_max, "btn_{idx} height must be positive");
+            assert!(
+                t.v_max < bottom_target.v_min,
+                "btn_{idx} bottom ({}) must be strictly above bottom bar top ({})",
+                t.v_max,
+                bottom_target.v_min
+            );
+            assert!(
+                t.v_max <= max_allowed_v + 1e-5,
+                "btn_{idx} bottom ({}) must stay within bottom margin ({})",
+                t.v_max,
+                max_allowed_v
+            );
+            if idx > 0 {
+                assert!(
+                    btn_targets[idx - 1].v_max <= t.v_min + 1e-5,
+                    "btn_{} and btn_{idx} must not overlap",
+                    idx - 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_reticle_handles_non_finite_and_out_of_range_uv_without_panic() {
+        let renderer = PanelRenderer::new();
+        let spec = sample_spec();
+        let base = renderer.render(&RenderContext {
+            spec: &spec,
+            peers: &[],
+            active_peer_id: None,
+            mount_preset: MountPreset::LeftInnerWrist,
+            coexistence_mode: CoexistenceMode::ExclusiveTab,
+            external_conflicts: &[],
+            hovered_id: None,
+            cursor_uv: Some((f32::NAN, f32::INFINITY)),
+            cursor_pressing: true,
+        });
+        assert_eq!(base.rgba.len(), (PANEL_WIDTH * PANEL_HEIGHT * 4) as usize);
+
+        for uv in [
+            (f32::NAN, 0.5),
+            (0.5, f32::NEG_INFINITY),
+            (1e30, -1e30),
+            (-5.0, 5.0),
+        ] {
+            let composed = renderer.compose_with_cursor(&base, Some(uv), true);
+            assert_eq!(composed.len(), (PANEL_WIDTH * PANEL_HEIGHT * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn truncate_text_appends_ellipsis_when_exceeding_max_width() {
+        // 1 文字幅 10px として 50px 以内に収まる文字はそのまま
+        assert_eq!(
+            truncate_text_with_ellipsis("ABCDE", 50.0, "…", |_| 10.0),
+            "ABCDE"
+        );
+        // 超過時は末尾に省略記号が付与され幅上限以内に収まる
+        let truncated = truncate_text_with_ellipsis("あいうえおかきくけこ", 50.0, "…", |_| 10.0);
+        assert_eq!(truncated, "あいうえ…");
+        assert!(truncated.ends_with('…'));
+
+        // 実フォントが利用可能なら fontdue メトリクスでも省略記号と幅制限を検証
+        let renderer = PanelRenderer::new();
+        if let Some(font) = renderer.active_font() {
+            let ellipsis = if font.lookup_glyph_index('…') != 0 {
+                "…"
+            } else {
+                "..."
+            };
+            let max_w = 80.0;
+            let fitted = truncate_text_with_ellipsis(
+                "非常に長い日本語とEnglishの混在ラベル文字列",
+                max_w,
+                ellipsis,
+                |ch| font.metrics(ch, 18.0).advance_width,
+            );
+            assert!(fitted.ends_with(ellipsis));
+            let rendered_w: f32 = fitted
+                .chars()
+                .map(|ch| font.metrics(ch, 18.0).advance_width)
+                .sum();
+            assert!(rendered_w <= max_w + 1e-3);
         }
     }
 }

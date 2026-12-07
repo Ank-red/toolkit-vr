@@ -16,11 +16,27 @@ pub struct WatchGestureMetrics {
     pub gaze_angle_deg: f32,
 }
 
+impl WatchGestureMetrics {
+    /// すべての計測値が有限値かどうかを返す。
+    pub fn is_finite(self) -> bool {
+        self.distance_m.is_finite()
+            && self.normal_angle_deg.is_finite()
+            && self.gaze_angle_deg.is_finite()
+    }
+}
+
 /// HMD とパネルのワールド姿勢からチラ見距離・法線角度・視線角度を算出する。
 pub fn compute_watch_gesture_metrics(
     hmd_world: &Mat34,
     panel_world: &Mat34,
 ) -> WatchGestureMetrics {
+    if !hmd_world.is_finite() || !panel_world.is_finite() {
+        return WatchGestureMetrics {
+            distance_m: f32::NAN,
+            normal_angle_deg: 180.0,
+            gaze_angle_deg: 180.0,
+        };
+    }
     let hmd_pos = hmd_world.position();
     let panel_pos = panel_world.position();
     let to_hmd = hmd_pos - panel_pos;
@@ -80,24 +96,29 @@ impl WatchVisibilityTracker {
             return true;
         }
 
+        let safe_cfg = cfg.sanitized();
         let metrics = compute_watch_gesture_metrics(hmd_world, panel_world);
+        if !metrics.is_finite() {
+            self.visible = false;
+            return false;
+        }
         let dist = metrics.distance_m;
         let normal_angle = metrics.normal_angle_deg;
         let gaze_angle = metrics.gaze_angle_deg;
 
         if self.visible {
-            let too_close = dist < cfg.min_distance_m * 0.7;
-            let too_far = dist > cfg.max_distance_m * 1.15;
-            let turned_away = normal_angle > cfg.hide_normal_angle_deg;
-            let looked_away = gaze_angle > cfg.hide_gaze_angle_deg;
+            let too_close = dist < safe_cfg.min_distance_m * 0.7;
+            let too_far = dist > safe_cfg.max_distance_m * 1.15;
+            let turned_away = normal_angle > safe_cfg.hide_normal_angle_deg;
+            let looked_away = gaze_angle > safe_cfg.hide_gaze_angle_deg;
             let angle_hidden = !interaction_locked && (turned_away || looked_away);
             if too_close || too_far || angle_hidden {
                 self.visible = false;
             }
         } else {
-            let in_range = dist >= cfg.min_distance_m && dist <= cfg.max_distance_m;
-            let facing_user = normal_angle <= cfg.show_normal_angle_deg;
-            let looking_at = gaze_angle <= cfg.show_gaze_angle_deg;
+            let in_range = dist >= safe_cfg.min_distance_m && dist <= safe_cfg.max_distance_m;
+            let facing_user = normal_angle <= safe_cfg.show_normal_angle_deg;
+            let looking_at = gaze_angle <= safe_cfg.show_gaze_angle_deg;
             if in_range && facing_user && looking_at {
                 self.visible = true;
             }
@@ -127,7 +148,16 @@ pub struct TouchTarget {
 impl TouchTarget {
     /// UV 座標が矩形内に含まれるかを返す。
     pub fn contains(&self, u: f32, v: f32) -> bool {
-        u >= self.u_min && u <= self.u_max && v >= self.v_min && v <= self.v_max
+        u.is_finite()
+            && v.is_finite()
+            && self.u_min.is_finite()
+            && self.u_max.is_finite()
+            && self.v_min.is_finite()
+            && self.v_max.is_finite()
+            && u >= self.u_min
+            && u <= self.u_max
+            && v >= self.v_min
+            && v <= self.v_max
     }
 }
 
@@ -146,9 +176,13 @@ pub struct TouchUpdate {
 
 /// 指先ローカル座標がパネルのホバー／押下操作圏内にあるかを返す。
 pub fn is_point_in_interaction_zone(pt: PanelLocalPoint, cfg: &TouchConfig) -> bool {
+    if !pt.is_finite() {
+        return false;
+    }
+    let safe_cfg = cfg.sanitized();
     let inside_panel = (0.0..=1.0).contains(&pt.u) && (0.0..=1.0).contains(&pt.v);
-    let min_hover = cfg.press_min_depth_m - 0.005;
-    inside_panel && pt.depth_m >= min_hover && pt.depth_m <= cfg.hover_depth_m
+    let min_hover = safe_cfg.press_min_depth_m - 0.005;
+    inside_panel && pt.depth_m >= min_hover && pt.depth_m <= safe_cfg.hover_depth_m
 }
 
 /// 反対側コントローラ先端による物理タッチ状態機械。
@@ -185,19 +219,20 @@ impl TouchTracker {
             self.latched = false;
             return TouchUpdate::default();
         }
-        let Some(pt) = point else {
+        let Some(pt) = point.filter(|p| p.is_finite()) else {
             self.latched = false;
             return TouchUpdate::default();
         };
 
+        let safe_cfg = cfg.sanitized();
         let inside_panel = (0.0..=1.0).contains(&pt.u) && (0.0..=1.0).contains(&pt.v);
-        if !inside_panel || pt.depth_m > cfg.release_depth_m {
+        if !inside_panel || pt.depth_m > safe_cfg.release_depth_m {
             self.latched = false;
         }
 
-        let min_press = cfg.press_min_depth_m;
+        let min_press = safe_cfg.press_min_depth_m;
         let min_hover = min_press - 0.005;
-        let in_hover_depth = pt.depth_m >= min_hover && pt.depth_m <= cfg.hover_depth_m;
+        let in_hover_depth = pt.depth_m >= min_hover && pt.depth_m <= safe_cfg.hover_depth_m;
         if !inside_panel || !in_hover_depth {
             return TouchUpdate::default();
         }
@@ -207,8 +242,8 @@ impl TouchTracker {
             .find(|t| t.enabled && t.contains(pt.u, pt.v))
             .map(|t| t.id.clone());
 
-        let is_pressing = pt.depth_m >= min_press && pt.depth_m <= cfg.press_depth_m;
-        let debounce = Duration::from_millis(cfg.debounce_ms);
+        let is_pressing = pt.depth_m >= min_press && pt.depth_m <= safe_cfg.press_depth_m;
+        let debounce = Duration::from_millis(safe_cfg.debounce_ms);
         let debounce_ok = self
             .last_trigger
             .is_none_or(|prev| now.duration_since(prev) >= debounce);
@@ -397,5 +432,60 @@ mod tests {
         );
         assert_eq!(deep_press.triggered_id.as_deref(), Some("btn"));
         assert!(deep_press.cursor_pressing);
+    }
+
+    #[test]
+    fn non_finite_poses_and_touch_points_do_not_stick_visibility_or_trigger() {
+        let cfg = WatchGestureConfig::default();
+        let mut vis = WatchVisibilityTracker::new();
+        let hmd = Mat34::identity();
+        let facing = Mat34::from_translation(0.0, 0.0, -0.40);
+        assert!(vis.update(&hmd, &facing, &cfg));
+
+        // 表示中に NaN / Infinity 姿勢が混入しても永久表示固着せず非表示へ倒れること
+        let nan_pose = Mat34::from_translation(f32::NAN, 0.0, -0.40);
+        assert!(!vis.update_with_interaction_lock(&hmd, &nan_pose, &cfg, true));
+        assert!(!vis.is_visible());
+
+        assert!(vis.update(&hmd, &facing, &cfg));
+        let inf_pose = Mat34::from_translation(0.0, 0.0, f32::INFINITY);
+        assert!(!vis.update_with_interaction_lock(&inf_pose, &facing, &cfg, false));
+
+        // 異常設定（NaN）でもパニック・固着せず既定値へフォールバックすること
+        let bad_cfg = WatchGestureConfig {
+            enabled: true,
+            show_normal_angle_deg: f32::NAN,
+            hide_normal_angle_deg: f32::NAN,
+            show_gaze_angle_deg: f32::INFINITY,
+            hide_gaze_angle_deg: f32::NEG_INFINITY,
+            min_distance_m: f32::NAN,
+            max_distance_m: f32::NAN,
+        };
+        assert!(vis.update(&hmd, &facing, &bad_cfg));
+        let away = Mat34::from_translation(0.0, 0.0, -5.0);
+        assert!(!vis.update(&hmd, &away, &bad_cfg));
+
+        // 非有限タッチ座標は操作圏外扱いになり発火しない
+        let touch_cfg = TouchConfig::default();
+        let nan_pt = PanelLocalPoint {
+            u: f32::NAN,
+            v: 0.5,
+            depth_m: 0.005,
+        };
+        assert!(!is_point_in_interaction_zone(nan_pt, &touch_cfg));
+
+        let mut touch = TouchTracker::new();
+        let targets = vec![TouchTarget {
+            id: "btn".to_string(),
+            u_min: 0.0,
+            u_max: 1.0,
+            v_min: 0.0,
+            v_max: 1.0,
+            enabled: true,
+        }];
+        let upd = touch.update(Some(nan_pt), &targets, &touch_cfg, true, Instant::now());
+        assert!(upd.hovered_id.is_none());
+        assert!(upd.triggered_id.is_none());
+        assert!(upd.cursor_uv.is_none());
     }
 }

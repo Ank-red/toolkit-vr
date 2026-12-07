@@ -29,6 +29,9 @@ impl ColorRgba {
     /// `#RRGGBB` または `#RRGGBBAA` 形式の 16 進文字列をパースする。
     pub fn from_hex(hex: &str) -> Option<Self> {
         let trimmed = hex.trim().trim_start_matches('#');
+        if !trimmed.is_ascii() {
+            return None;
+        }
         if trimmed.len() == 6 {
             let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
             let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
@@ -43,6 +46,15 @@ impl ColorRgba {
             return Some(Self::rgba(r, g, b, a));
         }
         None
+    }
+}
+
+/// 浮動小数点設定値を安全な有限範囲へクランプする（非有限時は既定値へフォールバック）。
+pub(crate) fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default.clamp(min, max)
     }
 }
 
@@ -263,6 +275,20 @@ pub struct CustomOffset {
     pub roll_deg: f32,
 }
 
+impl CustomOffset {
+    /// 非有限値および極端なオフセットを安全な有限範囲へクランプしたコピーを返す。
+    pub(crate) fn sanitized(&self) -> Self {
+        Self {
+            x_m: sanitize_f32(self.x_m, 0.0, -2.0, 2.0),
+            y_m: sanitize_f32(self.y_m, 0.0, -2.0, 2.0),
+            z_m: sanitize_f32(self.z_m, 0.0, -2.0, 2.0),
+            pitch_deg: sanitize_f32(self.pitch_deg, 0.0, -360.0, 360.0),
+            yaw_deg: sanitize_f32(self.yaw_deg, 0.0, -360.0, 360.0),
+            roll_deg: sanitize_f32(self.roll_deg, 0.0, -360.0, 360.0),
+        }
+    }
+}
+
 /// 腕時計チラ見ジェスチャー判定パラメータ。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,6 +319,41 @@ impl Default for WatchGestureConfig {
             hide_gaze_angle_deg: 55.0,
             min_distance_m: 0.15,
             max_distance_m: 0.85,
+        }
+    }
+}
+
+impl WatchGestureConfig {
+    /// ヒステリシス閾値・距離上限の非有限値や逆転を安全な有限範囲へ補正する。
+    pub(crate) fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let show_normal = sanitize_f32(
+            self.show_normal_angle_deg,
+            d.show_normal_angle_deg,
+            1.0,
+            180.0,
+        );
+        let hide_normal = sanitize_f32(
+            self.hide_normal_angle_deg,
+            d.hide_normal_angle_deg,
+            1.0,
+            180.0,
+        )
+        .max(show_normal);
+        let show_gaze = sanitize_f32(self.show_gaze_angle_deg, d.show_gaze_angle_deg, 1.0, 180.0);
+        let hide_gaze = sanitize_f32(self.hide_gaze_angle_deg, d.hide_gaze_angle_deg, 1.0, 180.0)
+            .max(show_gaze);
+        let min_dist = sanitize_f32(self.min_distance_m, d.min_distance_m, 0.02, 5.0);
+        let max_dist =
+            sanitize_f32(self.max_distance_m, d.max_distance_m, 0.05, 10.0).max(min_dist + 0.01);
+        Self {
+            enabled: self.enabled,
+            show_normal_angle_deg: show_normal,
+            hide_normal_angle_deg: hide_normal,
+            show_gaze_angle_deg: show_gaze,
+            hide_gaze_angle_deg: hide_gaze,
+            min_distance_m: min_dist,
+            max_distance_m: max_dist,
         }
     }
 }
@@ -333,6 +394,49 @@ impl Default for TouchConfig {
             haptic_pulse_us: 1800,
             // コントローラ先端（前方 -Z へ 5.5cm）を仮想指先とする
             fingertip_offset_m: [0.0, 0.0, -0.055],
+        }
+    }
+}
+
+impl TouchConfig {
+    /// 深度閾値・デバウンス・振動時間・指先オフセットを安全な有限範囲へ補正する。
+    pub(crate) fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let hover_depth_m = sanitize_f32(self.hover_depth_m, d.hover_depth_m, 0.005, 0.50);
+        let press_depth_m =
+            sanitize_f32(self.press_depth_m, d.press_depth_m, 0.0, 0.30).min(hover_depth_m);
+        let press_min_depth_m =
+            sanitize_f32(self.press_min_depth_m, d.press_min_depth_m, -0.30, 0.0)
+                .min(press_depth_m);
+        let release_depth_m =
+            sanitize_f32(self.release_depth_m, d.release_depth_m, 0.001, 0.50).max(press_depth_m);
+        Self {
+            hover_depth_m,
+            press_depth_m,
+            press_min_depth_m,
+            release_depth_m,
+            debounce_ms: self.debounce_ms.min(60_000),
+            haptic_pulse_us: self.haptic_pulse_us.min(3_999),
+            fingertip_offset_m: [
+                sanitize_f32(
+                    self.fingertip_offset_m[0],
+                    d.fingertip_offset_m[0],
+                    -0.50,
+                    0.50,
+                ),
+                sanitize_f32(
+                    self.fingertip_offset_m[1],
+                    d.fingertip_offset_m[1],
+                    -0.50,
+                    0.50,
+                ),
+                sanitize_f32(
+                    self.fingertip_offset_m[2],
+                    d.fingertip_offset_m[2],
+                    -0.50,
+                    0.50,
+                ),
+            ],
         }
     }
 }
@@ -410,6 +514,18 @@ impl Default for OverlayConfig {
             diagnostics_enabled: false,
             diagnostics_log_path: None,
         }
+    }
+}
+
+impl OverlayConfig {
+    /// パネル横幅 [m] を安全な有限範囲（`0.03..=1.0`）へ補正して返す。
+    pub(crate) fn sanitized_width_m(&self) -> f32 {
+        sanitize_f32(self.width_m, Self::default().width_m, 0.03, 1.0)
+    }
+
+    /// パネル不透明度を安全な有限範囲（`0.1..=1.0`）へ補正して返す。
+    pub(crate) fn sanitized_alpha(&self) -> f32 {
+        sanitize_f32(self.alpha, Self::default().alpha, 0.1, 1.0)
     }
 }
 
@@ -795,5 +911,84 @@ mod tests {
         let restored: OverlayDiagnostics =
             serde_json::from_str(&json).expect("deserialize diagnostics");
         assert_eq!(restored, diag);
+    }
+
+    #[test]
+    fn color_from_hex_parses_valid_and_rejects_non_ascii_without_panic() {
+        assert_eq!(
+            ColorRgba::from_hex("#006494"),
+            Some(ColorRgba::rgb(0x00, 0x64, 0x94))
+        );
+        assert_eq!(
+            ColorRgba::from_hex("  #11223344  "),
+            Some(ColorRgba::rgba(0x11, 0x22, 0x33, 0x44))
+        );
+        // 6 バイト・8 バイトの非 ASCII 文字列でもマルチバイトスライスパニックしないこと
+        assert_eq!(ColorRgba::from_hex("#赤色"), None);
+        assert_eq!(ColorRgba::from_hex("赤色"), None);
+        assert_eq!(ColorRgba::from_hex("#赤色ff"), None);
+        assert_eq!(ColorRgba::from_hex("#😀😀"), None);
+        assert_eq!(ColorRgba::from_hex("#日本語"), None);
+        assert_eq!(ColorRgba::from_hex("#zzzzzz"), None);
+        assert_eq!(ColorRgba::from_hex(""), None);
+    }
+
+    #[test]
+    fn config_sanitization_clamps_non_finite_and_out_of_range_values() {
+        let cfg = OverlayConfig {
+            width_m: f32::NAN,
+            alpha: f32::INFINITY,
+            custom_offset: CustomOffset {
+                x_m: f32::NAN,
+                y_m: 99.0,
+                z_m: f32::NEG_INFINITY,
+                pitch_deg: 1000.0,
+                yaw_deg: f32::NAN,
+                roll_deg: -900.0,
+            },
+            watch_gesture: WatchGestureConfig {
+                enabled: true,
+                show_normal_angle_deg: f32::NAN,
+                hide_normal_angle_deg: 10.0,
+                show_gaze_angle_deg: -5.0,
+                hide_gaze_angle_deg: f32::INFINITY,
+                min_distance_m: 2.0,
+                max_distance_m: 0.5,
+            },
+            touch: TouchConfig {
+                hover_depth_m: f32::NAN,
+                press_depth_m: 5.0,
+                press_min_depth_m: f32::NEG_INFINITY,
+                release_depth_m: 0.0,
+                debounce_ms: u64::MAX,
+                haptic_pulse_us: u16::MAX,
+                fingertip_offset_m: [f32::NAN, 10.0, f32::NEG_INFINITY],
+            },
+            ..OverlayConfig::default()
+        };
+
+        assert!((cfg.sanitized_width_m() - 0.145).abs() < 1e-6);
+        assert!((cfg.sanitized_alpha() - 0.94).abs() < 1e-6);
+
+        let off = cfg.custom_offset.sanitized();
+        assert_eq!(off.x_m, 0.0);
+        assert_eq!(off.y_m, 2.0);
+        assert_eq!(off.z_m, 0.0);
+        assert_eq!(off.pitch_deg, 360.0);
+        assert_eq!(off.yaw_deg, 0.0);
+        assert_eq!(off.roll_deg, -360.0);
+
+        let wg = cfg.watch_gesture.sanitized();
+        assert!(wg.hide_normal_angle_deg >= wg.show_normal_angle_deg);
+        assert!(wg.hide_gaze_angle_deg >= wg.show_gaze_angle_deg);
+        assert!(wg.max_distance_m > wg.min_distance_m);
+
+        let tc = cfg.touch.sanitized();
+        assert!(tc.press_min_depth_m <= tc.press_depth_m);
+        assert!(tc.press_depth_m <= tc.hover_depth_m);
+        assert!(tc.release_depth_m >= tc.press_depth_m);
+        assert!(tc.debounce_ms <= 60_000);
+        assert!(tc.haptic_pulse_us <= 3_999);
+        assert!(tc.fingertip_offset_m.iter().all(|v| v.is_finite()));
     }
 }

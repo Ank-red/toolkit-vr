@@ -1,0 +1,164 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" aria-labelledby="title desc">
+  <title id="title">toolkit-vr アーキテクチャ概要</title>
+  <desc id="desc">ホストアプリから toolkit-vr の腕時計型オーバーレイパネルを介して SteamVR / OpenVR へ連携する構成図</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#132238"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#006494"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="panelGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#101a2c"/>
+      <stop offset="100%" stop-color="#0d1524"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: 'Noto Sans JP', 'Yu Gothic UI', 'Meiryo', system-ui, -apple-system, sans-serif; }
+    .h1 { font-size: 22px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 13px; fill: #94a3b8; }
+    .card-title { font-size: 14px; font-weight: 700; fill: #e2e8f0; }
+    .label { font-size: 12px; fill: #cbd5e1; }
+    .muted { font-size: 11px; fill: #94a3b8; }
+    .chip { font-size: 11px; font-weight: 600; fill: #e0f2fe; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: #7dd3fc; }
+  </style>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="960" height="440" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="958" height="438" rx="17" fill="none" stroke="#1e3a5f" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="28" y="24" width="6" height="40" rx="3" fill="url(#accentGrad)"/>
+  <text x="46" y="43" class="h1">toolkit-vr</text>
+  <text x="158" y="43" class="sub">SteamVR / OpenVR 腕時計型オーバーレイ Pure Rust クレート</text>
+  <text x="46" y="61" class="muted">腕時計チラ見表示 ・ 反対手物理タッチ＆ハプティクス ・ 2 階層競合回避 ・ ゼロ CMake 動的ロード</text>
+
+  <!-- Right badge -->
+  <rect x="748" y="26" width="184" height="30" rx="15" fill="#0f2942" stroke="#0284c7" stroke-width="1"/>
+  <text x="840" y="45" text-anchor="middle" class="chip">MPL-2.0 OR GPL-3.0-only</text>
+
+  <!-- Column 1: Host App -->
+  <rect x="28" y="92" width="244" height="316" rx="14" fill="#131e31" stroke="#334155" stroke-width="1.2"/>
+  <text x="46" y="118" class="card-title">1. ホストアプリケーション</text>
+  <text x="46" y="135" class="muted">任意の Rust / Tauri アプリから利用</text>
+
+  <rect x="44" y="152" width="212" height="72" rx="10" fill="#1b2940" stroke="#0284c7" stroke-width="1"/>
+  <text x="58" y="173" class="mono">PanelSpec / OverlayConfig</text>
+  <text x="58" y="192" class="label">・タイトル / バッジ / ボタン定義</text>
+  <text x="58" y="210" class="label">・装着プリセット / 診断設定</text>
+
+  <rect x="44" y="240" width="212" height="68" rx="10" fill="#1b2940" stroke="#22c55e" stroke-width="1"/>
+  <text x="58" y="261" class="mono" style="fill:#86efac;">OverlayEvent コールバック</text>
+  <text x="58" y="280" class="label">・ButtonPressed / MountPreset</text>
+  <text x="58" y="297" class="label">・ActivePeer / StatusChanged</text>
+
+  <rect x="44" y="324" width="212" height="68" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="58" y="345" class="mono">VrOverlayHandle</text>
+  <text x="58" y="364" class="label">・status() / diagnostics()</text>
+  <text x="58" y="381" class="label">・render_preview_png()</text>
+
+  <!-- Arrows Col 1 <-> Col 2 -->
+  <line x1="274" y1="188" x2="318" y2="188" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="318" y1="274" x2="274" y2="274" stroke="#4ade80" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Column 2: toolkit-vr Core & Watch Panel Preview -->
+  <rect x="322" y="92" width="316" height="316" rx="14" fill="url(#panelGrad)" stroke="#0284c7" stroke-width="1.5"/>
+  <text x="340" y="118" class="card-title">2. toolkit-vr コア＆描画エンジン</text>
+  <text x="340" y="135" class="muted">60Hz ワーカースレッド（RAII 停止ガード付き）</text>
+
+  <!-- Mini Watch Panel Mockup -->
+  <rect x="340" y="148" width="144" height="244" rx="12" fill="#0b1320" stroke="#006494" stroke-width="1.5"/>
+  <!-- Peer tabs -->
+  <rect x="348" y="156" width="58" height="18" rx="5" fill="#006494"/>
+  <text x="377" y="169" text-anchor="middle" style="font-size:9px;fill:#fff;font-weight:700;">App A</text>
+  <rect x="410" y="156" width="38" height="18" rx="5" fill="#1e293b"/>
+  <text x="429" y="169" text-anchor="middle" style="font-size:9px;fill:#cbd5e1;">App B</text>
+  <rect x="452" y="156" width="24" height="18" rx="5" fill="#1e293b"/>
+  <text x="464" y="169" text-anchor="middle" style="font-size:8px;fill:#94a3b8;">並列</text>
+  <!-- Header -->
+  <rect x="348" y="180" width="3" height="22" rx="1.5" fill="#38bdf8"/>
+  <text x="356" y="191" style="font-size:10px;fill:#f8fafc;font-weight:700;">Watch Overlay</text>
+  <text x="356" y="202" style="font-size:8px;fill:#94a3b8;">512×640 RGBA</text>
+  <!-- Badges -->
+  <rect x="348" y="209" width="60" height="24" rx="5" fill="#182234" stroke="#334155" stroke-width="0.8"/>
+  <circle cx="356" cy="217" r="2.5" fill="#4ade80"/>
+  <text x="362" y="220" style="font-size:8px;fill:#94a3b8;">OSC</text>
+  <text x="355" y="230" style="font-size:9px;fill:#f1f5f9;">接続中</text>
+  <rect x="414" y="209" width="62" height="24" rx="5" fill="#182234" stroke="#334155" stroke-width="0.8"/>
+  <circle cx="422" cy="217" r="2.5" fill="#38bdf8"/>
+  <text x="428" y="220" style="font-size:8px;fill:#94a3b8;">地点</text>
+  <text x="421" y="230" style="font-size:9px;fill:#f1f5f9;">12 件</text>
+  <!-- Buttons -->
+  <rect x="348" y="241" width="128" height="32" rx="7" fill="#006494"/>
+  <circle cx="358" cy="257" r="3" fill="#86efac"/>
+  <text x="366" y="260" style="font-size:9.5px;fill:#f8fafc;font-weight:600;">現在地を記録</text>
+  <rect x="348" y="279" width="128" height="32" rx="7" fill="#15803d"/>
+  <circle cx="358" cy="295" r="3" fill="#e2e8f0"/>
+  <text x="366" y="298" style="font-size:9.5px;fill:#f8fafc;font-weight:600;">記録モード切替</text>
+  <rect x="348" y="317" width="128" height="32" rx="7" fill="#334155"/>
+  <circle cx="358" cy="333" r="3" fill="#e2e8f0"/>
+  <text x="366" y="336" style="font-size:9.5px;fill:#e2e8f0;">メニュー操作…</text>
+  <!-- Cursor reticle -->
+  <circle cx="442" cy="257" r="7" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+  <circle cx="442" cy="257" r="2" fill="#ffffff"/>
+  <!-- Bottom bar -->
+  <rect x="348" y="359" width="76" height="24" rx="6" fill="#1e293b" stroke="#475569" stroke-width="0.8"/>
+  <text x="386" y="374" text-anchor="middle" style="font-size:8.5px;fill:#e2e8f0;">左手首・内側 ▶</text>
+  <rect x="428" y="359" width="48" height="24" rx="6" fill="#0f172a"/>
+  <text x="452" y="374" text-anchor="middle" style="font-size:8px;fill:#fbbf24;">退避待機</text>
+
+  <!-- Internal modules list -->
+  <rect x="496" y="148" width="128" height="54" rx="9" fill="#18253a" stroke="#334155" stroke-width="1"/>
+  <text x="506" y="167" class="mono">WatchGesture</text>
+  <text x="506" y="183" class="muted">視線＆法線角判定</text>
+  <text x="506" y="196" class="muted">NaN 防御・ヒステリシス</text>
+
+  <rect x="496" y="211" width="128" height="54" rx="9" fill="#18253a" stroke="#334155" stroke-width="1"/>
+  <text x="506" y="230" class="mono">TouchTracker</text>
+  <text x="506" y="246" class="muted">反対手 UV・深度判定</text>
+  <text x="506" y="259" class="muted">ラッチ・操作中ロック</text>
+
+  <rect x="496" y="274" width="128" height="54" rx="9" fill="#18253a" stroke="#334155" stroke-width="1"/>
+  <text x="506" y="293" class="mono">PanelRenderer</text>
+  <text x="506" y="309" class="muted">WOFF2 + fontdue</text>
+  <text x="506" y="322" class="muted">動的レイアウト・省略…</text>
+
+  <rect x="496" y="337" width="128" height="55" rx="9" fill="#18253a" stroke="#334155" stroke-width="1"/>
+  <text x="506" y="356" class="mono">PeerCoordinator</text>
+  <text x="506" y="372" class="muted">採用アプリ間調停</text>
+  <text x="506" y="385" class="muted">タブ切替 / 肘スタック</text>
+
+  <!-- Arrows Col 2 <-> Col 3 -->
+  <line x1="640" y1="196" x2="684" y2="196" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="684" y1="286" x2="640" y2="286" stroke="#4ade80" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Column 3: SteamVR / OpenVR & Diagnostics -->
+  <rect x="688" y="92" width="244" height="316" rx="14" fill="#131e31" stroke="#334155" stroke-width="1.2"/>
+  <text x="706" y="118" class="card-title">3. SteamVR / 実行時連携</text>
+  <text x="706" y="135" class="muted">非 VR 環境でも安全にフォールバック</text>
+
+  <rect x="704" y="152" width="212" height="72" rx="10" fill="#1b2940" stroke="#0284c7" stroke-width="1"/>
+  <text x="718" y="173" class="mono">OpenVR 動的ロード</text>
+  <text x="718" y="192" class="label">・openvr_api.dll / .so</text>
+  <text x="718" y="210" class="label">・SteamVR vrclient_x64.dll</text>
+
+  <rect x="704" y="240" width="212" height="68" rx="10" fill="#1b2940" stroke="#f59e0b" stroke-width="1"/>
+  <text x="718" y="261" class="mono" style="fill:#fcd34d;">外部オーバーレイ競合回避</text>
+  <text x="718" y="280" class="label">・OVR Toolkit / XSOverlay 検知</text>
+  <text x="718" y="297" class="label">・自動退避（タッチ中ワープ抑止）</text>
+
+  <rect x="704" y="324" width="212" height="68" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="718" y="345" class="mono">診断ログ保護 (.log / .jsonl)</text>
+  <text x="718" y="364" class="label">・UNC / symlink / 拡張子検証</text>
+  <text x="718" y="381" class="label">・10MB ローテーション時ヘッダ検査</text>
+</svg>

@@ -6,7 +6,7 @@
 use std::ops::{Add, Sub};
 
 use crate::renderer::{PANEL_HEIGHT, PANEL_WIDTH};
-use crate::types::{CustomOffset, MountPreset};
+use crate::types::{CustomOffset, MountPreset, OverlayConfig, sanitize_f32};
 
 /// 並列スタック表示（`StackedOffset`）時のパネル間余白 [m]。
 const STACK_MARGIN_M: f32 = 0.020;
@@ -28,6 +28,11 @@ impl Vec3 {
         Self { x, y, z }
     }
 
+    /// 全成分が有限値（非 `NaN`・非 `±Infinity`）かどうかを返す。
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
     /// スカラー倍。
     pub fn scale(self, s: f32) -> Self {
         Self::new(self.x * s, self.y * s, self.z * s)
@@ -43,11 +48,15 @@ impl Vec3 {
         self.dot(self).sqrt()
     }
 
-    /// 正規化ベクトルを返す（ゼロベクトル時は `None`）。
+    /// 正規化ベクトルを返す（ゼロベクトル・非有限時は `None`）。
     pub fn normalized(self) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
         let len = self.length();
-        if len > 1e-6 {
-            Some(self.scale(1.0 / len))
+        if len.is_finite() && len > 1e-6 {
+            let scaled = self.scale(1.0 / len);
+            scaled.is_finite().then_some(scaled)
         } else {
             None
         }
@@ -71,11 +80,17 @@ impl Sub for Vec3 {
 }
 
 /// 2 つの単位ベクトル（または非ゼロベクトル）間の角度 [deg] を算出する。
+///
+/// 非有限値やゼロベクトルが含まれる場合は安全側の `180.0` を返す。
 pub fn angle_between_deg(a: Vec3, b: Vec3) -> f32 {
     let (Some(na), Some(nb)) = (a.normalized(), b.normalized()) else {
         return 180.0;
     };
-    na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees()
+    let dot = na.dot(nb);
+    if !dot.is_finite() {
+        return 180.0;
+    }
+    dot.clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 /// 3x4 剛体アフィン変換行列（OpenVR `HmdMatrix34_t` 互換）。
@@ -103,6 +118,11 @@ impl Mat34 {
         }
     }
 
+    /// 全要素が有限値（非 `NaN`・非 `±Infinity`）かどうかを返す。
+    pub fn is_finite(&self) -> bool {
+        self.m.iter().flatten().all(|v| v.is_finite())
+    }
+
     /// 平行移動行列を生成する。
     pub const fn from_translation(x: f32, y: f32, z: f32) -> Self {
         Self {
@@ -112,9 +132,16 @@ impl Mat34 {
 
     /// オイラー角（Z → X → Y 順、単位: 度）から回転行列を生成する。
     pub fn from_euler_deg(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> Self {
-        let (sp, cp) = pitch_deg.to_radians().sin_cos();
-        let (sy, cy) = yaw_deg.to_radians().sin_cos();
-        let (sr, cr) = roll_deg.to_radians().sin_cos();
+        let safe_pitch = if pitch_deg.is_finite() {
+            pitch_deg
+        } else {
+            0.0
+        };
+        let safe_yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
+        let safe_roll = if roll_deg.is_finite() { roll_deg } else { 0.0 };
+        let (sp, cp) = safe_pitch.to_radians().sin_cos();
+        let (sy, cy) = safe_yaw.to_radians().sin_cos();
+        let (sr, cr) = safe_roll.to_radians().sin_cos();
 
         let rx = Self {
             m: [
@@ -148,9 +175,9 @@ impl Mat34 {
         roll_deg: f32,
     ) -> Self {
         let mut rot = Self::from_euler_deg(pitch_deg, yaw_deg, roll_deg);
-        rot.m[0][3] = pos.x;
-        rot.m[1][3] = pos.y;
-        rot.m[2][3] = pos.z;
+        rot.m[0][3] = if pos.x.is_finite() { pos.x } else { 0.0 };
+        rot.m[1][3] = if pos.y.is_finite() { pos.y } else { 0.0 };
+        rot.m[2][3] = if pos.z.is_finite() { pos.z } else { 0.0 };
         rot
     }
 
@@ -244,6 +271,13 @@ pub struct PanelLocalPoint {
     pub depth_m: f32,
 }
 
+impl PanelLocalPoint {
+    /// 全座標成分が有限値かどうかを返す。
+    pub fn is_finite(self) -> bool {
+        self.u.is_finite() && self.v.is_finite() && self.depth_m.is_finite()
+    }
+}
+
 /// ワールド空間の指先位置をパネルローカル UV + 深度に変換する。
 pub fn world_point_to_panel_local(
     panel_world: &Mat34,
@@ -251,10 +285,26 @@ pub fn world_point_to_panel_local(
     panel_width_m: f32,
     panel_height_m: f32,
 ) -> PanelLocalPoint {
+    if !panel_world.is_finite() || !point_world.is_finite() {
+        return PanelLocalPoint {
+            u: f32::NAN,
+            v: f32::NAN,
+            depth_m: f32::NAN,
+        };
+    }
     let inv = panel_world.inverse_rigid();
     let local = inv.transform_point(point_world);
-    let safe_w = panel_width_m.max(1e-4);
-    let safe_h = panel_height_m.max(1e-4);
+    if !local.is_finite() {
+        return PanelLocalPoint {
+            u: f32::NAN,
+            v: f32::NAN,
+            depth_m: f32::NAN,
+        };
+    }
+    let default_w = OverlayConfig::default().width_m;
+    let default_h = default_w * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+    let safe_w = sanitize_f32(panel_width_m, default_w, 1e-4, 10.0);
+    let safe_h = sanitize_f32(panel_height_m, default_h, 1e-4, 10.0);
     let u = (local.x / safe_w) + 0.5;
     let v = 0.5 - (local.y / safe_h);
     PanelLocalPoint {
@@ -289,15 +339,18 @@ pub fn compute_mount_matrix(
     };
 
     // StackedOffset 時、前腕軸（+Z）に沿って並ぶパネル実寸法＋余白で肘側へ逃がす
-    let panel_width_m = panel_height_m * (PANEL_WIDTH as f32 / PANEL_HEIGHT as f32);
+    let default_h = OverlayConfig::default().width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+    let safe_panel_height_m = sanitize_f32(panel_height_m, default_h, 0.01, 2.0);
+    let panel_width_m = safe_panel_height_m * (PANEL_WIDTH as f32 / PANEL_HEIGHT as f32);
     let along_forearm_m = match preset {
         MountPreset::LeftInnerWrist | MountPreset::LeftForearm | MountPreset::RightInnerWrist => {
             panel_width_m
         }
-        MountPreset::LeftBackHand => panel_height_m,
+        MountPreset::LeftBackHand => safe_panel_height_m,
     };
-    let stack_shift_z = if stack_index > 0 {
-        stack_index as f32 * (along_forearm_m + STACK_MARGIN_M)
+    let clamped_stack_index = stack_index.min(16);
+    let stack_shift_z = if clamped_stack_index > 0 {
+        clamped_stack_index as f32 * (along_forearm_m + STACK_MARGIN_M)
     } else {
         0.0
     };
@@ -309,15 +362,20 @@ pub fn compute_mount_matrix(
         roll,
     );
 
+    let safe_custom = custom.sanitized();
     let (cx, cyaw, croll) = match preset {
-        MountPreset::RightInnerWrist => (-custom.x_m, -custom.yaw_deg, -custom.roll_deg),
+        MountPreset::RightInnerWrist => (
+            -safe_custom.x_m,
+            -safe_custom.yaw_deg,
+            -safe_custom.roll_deg,
+        ),
         MountPreset::LeftInnerWrist | MountPreset::LeftForearm | MountPreset::LeftBackHand => {
-            (custom.x_m, custom.yaw_deg, custom.roll_deg)
+            (safe_custom.x_m, safe_custom.yaw_deg, safe_custom.roll_deg)
         }
     };
     let custom_local_mat = Mat34::from_translation_euler_deg(
-        Vec3::new(cx, custom.y_m, custom.z_m),
-        custom.pitch_deg,
+        Vec3::new(cx, safe_custom.y_m, safe_custom.z_m),
+        safe_custom.pitch_deg,
         cyaw,
         croll,
     );
@@ -551,5 +609,34 @@ mod tests {
         assert!((ln.x + rn.x).abs() < 1e-5);
         assert!((ln.y - rn.y).abs() < 1e-5);
         assert!((ln.z - rn.z).abs() < 1e-5);
+    }
+
+    #[test]
+    fn non_finite_inputs_fail_safely_in_math_helpers() {
+        assert_eq!(
+            angle_between_deg(Vec3::new(f32::NAN, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0)),
+            180.0
+        );
+        assert_eq!(
+            angle_between_deg(Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            180.0
+        );
+        assert!(Vec3::new(1e30, 1e30, 1e30).normalized().is_none());
+
+        let bad_panel = Mat34::from_translation(f32::NAN, 0.0, 0.0);
+        assert!(!bad_panel.is_finite());
+        let local = world_point_to_panel_local(&bad_panel, Vec3::new(0.0, 0.0, 0.0), 0.145, 0.18);
+        assert!(!local.is_finite());
+
+        let bad_custom = CustomOffset {
+            x_m: f32::NAN,
+            y_m: f32::INFINITY,
+            z_m: f32::NEG_INFINITY,
+            pitch_deg: f32::NAN,
+            yaw_deg: f32::INFINITY,
+            roll_deg: f32::NEG_INFINITY,
+        };
+        let mount = compute_mount_matrix(MountPreset::LeftInnerWrist, &bad_custom, 0, f32::NAN);
+        assert!(mount.is_finite());
     }
 }
