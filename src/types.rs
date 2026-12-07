@@ -245,21 +245,21 @@ impl CoexistenceMode {
     }
 }
 
-/// マウント位置・角度のユーザー微調整オフセット。
+/// マウント位置・角度のユーザー微調整オフセット（パネルローカル基準）。
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomOffset {
-    /// コントローラ基準 X オフセット [m]。
+    /// パネルローカル X オフセット [m]（右方向、右手装着時は左右ミラー反転）。
     pub x_m: f32,
-    /// コントローラ基準 Y オフセット [m]。
+    /// パネルローカル Y オフセット [m]（上方向）。
     pub y_m: f32,
-    /// コントローラ基準 Z オフセット [m]。
+    /// パネルローカル Z オフセット [m]（パネル前面法線方向）。
     pub z_m: f32,
-    /// X 軸回転オフセット [deg]。
+    /// パネルローカル X 軸回転オフセット [deg]（上下チルト）。
     pub pitch_deg: f32,
-    /// Y 軸回転オフセット [deg]。
+    /// パネルローカル Y 軸回転オフセット [deg]（左右振り、右手装着時は符号反転）。
     pub yaw_deg: f32,
-    /// Z 軸回転オフセット [deg]。
+    /// パネルローカル Z 軸回転オフセット [deg]（ロール傾き、右手装着時は符号反転）。
     pub roll_deg: f32,
 }
 
@@ -297,6 +297,10 @@ impl Default for WatchGestureConfig {
     }
 }
 
+fn default_press_min_depth_m() -> f32 {
+    -0.045
+}
+
 /// 反対側コントローラ先端による物理タッチ判定パラメータ。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -305,6 +309,9 @@ pub struct TouchConfig {
     pub hover_depth_m: f32,
     /// 押下イベントを発火するパネル前面距離 [m]。
     pub press_depth_m: f32,
+    /// 押下判定を許容するパネル裏抜け下限距離 [m]（負値、既定 `-0.045`）。
+    #[serde(default = "default_press_min_depth_m")]
+    pub press_min_depth_m: f32,
     /// 押下ラッチを解除して再押下可能にする離脱距離 [m]。
     pub release_depth_m: f32,
     /// 連続押下を防ぐデバウンス時間 [ms]。
@@ -320,6 +327,7 @@ impl Default for TouchConfig {
         Self {
             hover_depth_m: 0.045,
             press_depth_m: 0.012,
+            press_min_depth_m: default_press_min_depth_m(),
             release_depth_m: 0.025,
             debounce_ms: 350,
             haptic_pulse_us: 1800,

@@ -34,6 +34,20 @@ impl WatchVisibilityTracker {
         panel_world: &Mat34,
         cfg: &WatchGestureConfig,
     ) -> bool {
+        self.update_with_interaction_lock(hmd_world, panel_world, cfg, false)
+    }
+
+    /// HMD とパネルのワールド姿勢から可視状態を更新し、最新の可視状態を返す。
+    ///
+    /// `interaction_locked` が `true`（反対手がホバー圏内または押下中）かつ現在表示中の場合、
+    /// 斜めタッチ操作時の角度ブレによる非表示遷移を一時ロックして操作キャンセルを防ぐ。
+    pub fn update_with_interaction_lock(
+        &mut self,
+        hmd_world: &Mat34,
+        panel_world: &Mat34,
+        cfg: &WatchGestureConfig,
+        interaction_locked: bool,
+    ) -> bool {
         if !cfg.enabled {
             self.visible = true;
             return true;
@@ -53,7 +67,8 @@ impl WatchVisibilityTracker {
             let too_far = dist > cfg.max_distance_m * 1.15;
             let turned_away = normal_angle > cfg.hide_normal_angle_deg;
             let looked_away = gaze_angle > cfg.hide_gaze_angle_deg;
-            if too_close || too_far || turned_away || looked_away {
+            let angle_hidden = !interaction_locked && (turned_away || looked_away);
+            if too_close || too_far || angle_hidden {
                 self.visible = false;
             }
         } else {
@@ -106,6 +121,13 @@ pub struct TouchUpdate {
     pub cursor_pressing: bool,
 }
 
+/// 指先ローカル座標がパネルのホバー／押下操作圏内にあるかを返す。
+pub fn is_point_in_interaction_zone(pt: PanelLocalPoint, cfg: &TouchConfig) -> bool {
+    let inside_panel = (0.0..=1.0).contains(&pt.u) && (0.0..=1.0).contains(&pt.v);
+    let min_hover = cfg.press_min_depth_m - 0.005;
+    inside_panel && pt.depth_m >= min_hover && pt.depth_m <= cfg.hover_depth_m
+}
+
 /// 反対側コントローラ先端による物理タッチ状態機械。
 #[derive(Debug, Clone, Default)]
 pub struct TouchTracker {
@@ -150,7 +172,9 @@ impl TouchTracker {
             self.latched = false;
         }
 
-        let in_hover_depth = pt.depth_m >= -0.025 && pt.depth_m <= cfg.hover_depth_m;
+        let min_press = cfg.press_min_depth_m;
+        let min_hover = min_press - 0.005;
+        let in_hover_depth = pt.depth_m >= min_hover && pt.depth_m <= cfg.hover_depth_m;
         if !inside_panel || !in_hover_depth {
             return TouchUpdate::default();
         }
@@ -160,7 +184,7 @@ impl TouchTracker {
             .find(|t| t.enabled && t.contains(pt.u, pt.v))
             .map(|t| t.id.clone());
 
-        let is_pressing = pt.depth_m >= -0.02 && pt.depth_m <= cfg.press_depth_m;
+        let is_pressing = pt.depth_m >= min_press && pt.depth_m <= cfg.press_depth_m;
         let debounce = Duration::from_millis(cfg.debounce_ms);
         let debounce_ok = self
             .last_trigger
@@ -301,5 +325,54 @@ mod tests {
             t0 + Duration::from_millis(750),
         );
         assert_eq!(press2.triggered_id.as_deref(), Some("record"));
+    }
+
+    #[test]
+    fn watch_gesture_locks_visibility_during_hover_or_press() {
+        let cfg = WatchGestureConfig::default();
+        let mut tracker = WatchVisibilityTracker::new();
+        let hmd = Mat34::identity();
+        let pos = Vec3::new(0.0, 0.0, -0.40);
+        let facing = Mat34::from_translation(pos.x, pos.y, pos.z);
+        assert!(tracker.update(&hmd, &facing, &cfg));
+
+        // 75 度傾けても interaction_locked = true なら表示維持される
+        let tilted_75 = Mat34::from_translation_euler_deg(pos, 75.0, 0.0, 0.0);
+        assert!(tracker.update_with_interaction_lock(&hmd, &tilted_75, &cfg, true));
+
+        // ロック解除すると通常通り非表示に戻る
+        assert!(!tracker.update_with_interaction_lock(&hmd, &tilted_75, &cfg, false));
+    }
+
+    #[test]
+    fn touch_press_tolerates_penetration_down_to_press_min_depth() {
+        let cfg = TouchConfig::default();
+        assert!((cfg.press_min_depth_m - (-0.045)).abs() < 1e-6);
+
+        let mut tracker = TouchTracker::new();
+        let targets = vec![TouchTarget {
+            id: "btn".to_string(),
+            u_min: 0.1,
+            u_max: 0.9,
+            v_min: 0.1,
+            v_max: 0.9,
+            enabled: true,
+        }];
+        let t0 = Instant::now();
+
+        // 裏抜け -3.8cm（旧仕様 -2.0cm では消失していた深度）でも押下認識する
+        let deep_press = tracker.update(
+            Some(PanelLocalPoint {
+                u: 0.5,
+                v: 0.5,
+                depth_m: -0.038,
+            }),
+            &targets,
+            &cfg,
+            true,
+            t0,
+        );
+        assert_eq!(deep_press.triggered_id.as_deref(), Some("btn"));
+        assert!(deep_press.cursor_pressing);
     }
 }

@@ -12,10 +12,12 @@ use crate::backend::OverlayBackend;
 use crate::backend::openvr::OpenVrBackend;
 use crate::coordinator::{CoordinationSnapshot, PeerCoordinator, now_unix_ms};
 use crate::error::OverlayError;
-use crate::gesture::{TouchTarget, TouchTracker, TouchUpdate, WatchVisibilityTracker};
+use crate::gesture::{
+    TouchTarget, TouchTracker, TouchUpdate, WatchVisibilityTracker, is_point_in_interaction_zone,
+};
 use crate::math::{Vec3, compute_mount_matrix, world_point_to_panel_local};
 use crate::renderer::{
-    PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderContext, TARGET_MODE_TOGGLE,
+    PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderContext, RenderedPanel, TARGET_MODE_TOGGLE,
     TARGET_MOUNT_CYCLE, TARGET_PEER_PREFIX,
 };
 use crate::types::{
@@ -33,6 +35,8 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const CONFLICT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
 /// プレビュー PNG 応答待ちタイムアウト。
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
+/// ホバーカーソルのみ移動時のテクスチャ転送スロットル間隔（最大 20Hz）。
+const CURSOR_UPLOAD_INTERVAL: Duration = Duration::from_millis(50);
 
 enum WorkerCommand {
     UpdatePanel(PanelSpec),
@@ -185,7 +189,11 @@ impl VrOverlayManager {
                     last_status: initial_status,
                     last_targets: Vec::new(),
                     panel_dirty: true,
+                    cursor_dirty: true,
+                    urgent_upload: true,
                     overlay_props_dirty: true,
+                    cached_base_panel: None,
+                    last_texture_upload: None,
                     last_visible_sent: None,
                     last_cursor_uv: None,
                     last_cursor_pressing: false,
@@ -248,7 +256,11 @@ struct OverlayWorker<B, F> {
     last_status: OverlayRuntimeStatus,
     last_targets: Vec<TouchTarget>,
     panel_dirty: bool,
+    cursor_dirty: bool,
+    urgent_upload: bool,
     overlay_props_dirty: bool,
+    cached_base_panel: Option<RenderedPanel>,
+    last_texture_upload: Option<Instant>,
     last_visible_sent: Option<bool>,
     last_cursor_uv: Option<(f32, f32)>,
     last_cursor_pressing: bool,
@@ -270,8 +282,9 @@ where
         self.last_peer_snapshot = self
             .coordinator
             .sync(self.config.mount_preset, now_unix_ms());
-        let initial_panel = self.render_current_panel();
-        self.last_targets = initial_panel.targets;
+        let initial_base = self.render_base_panel();
+        self.last_targets = initial_base.targets.clone();
+        self.cached_base_panel = Some(initial_base);
 
         let mut running = true;
         while running {
@@ -408,6 +421,8 @@ where
                             Ok(()) => {
                                 self.last_error = None;
                                 self.panel_dirty = true;
+                                self.cursor_dirty = true;
+                                self.urgent_upload = true;
                                 self.overlay_props_dirty = true;
                                 self.last_visible_sent = None;
                                 self.last_conflict_probe = None;
@@ -427,12 +442,26 @@ where
             return;
         }
 
-        // 3. オーバーレイ基本属性（幅・不透明度・描画順）の反映
+        let mut frame_error: Option<String> = None;
+
+        // 3. オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲）の反映
+        // 失敗時はエラーを記録し、全項目成功するまで次フレームで自動リトライする。
         if self.overlay_props_dirty {
-            let _ = self.backend.set_overlay_width_meters(self.config.width_m);
-            let _ = self.backend.set_overlay_alpha(self.config.alpha);
-            let _ = self.backend.set_overlay_sort_order(self.config.sort_order);
-            self.overlay_props_dirty = false;
+            let props_res = self
+                .backend
+                .set_overlay_width_meters(self.config.width_m)
+                .and_then(|()| self.backend.set_overlay_alpha(self.config.alpha))
+                .and_then(|()| self.backend.set_overlay_sort_order(self.config.sort_order))
+                .and_then(|()| self.backend.set_overlay_input_method_none())
+                .and_then(|()| self.backend.set_overlay_texture_bounds(0.0, 0.0, 1.0, 1.0));
+            match props_res {
+                Ok(()) => {
+                    self.overlay_props_dirty = false;
+                }
+                Err(e) => {
+                    frame_error = Some(e.to_string());
+                }
+            }
         }
 
         // 4. 定期的な外部オーバーレイ（VRCX-0 等）干渉プローブ
@@ -493,17 +522,43 @@ where
         let mut touch_update = TouchUpdate::default();
 
         if let (Some(m_idx), Some(m_pose)) = (mount_idx, mount_pose) {
-            let _ = self
+            if let Err(e) = self
                 .backend
-                .set_overlay_transform_relative(m_idx, &mount_rel);
+                .set_overlay_transform_relative(m_idx, &mount_rel)
+                && frame_error.is_none()
+            {
+                frame_error = Some(e.to_string());
+            }
             let panel_world = m_pose.mul_mat(&mount_rel);
+
+            // 反対手コントローラの仮想指先位置を先に算出し、
+            // ホバー圏内または押下中の間はチラ見角度ブレによる非表示を一時ロックする。
+            let touch_local_pt = touch_pose.map(|t_pose| {
+                let tip_cfg = self.config.touch.fingertip_offset_m;
+                let tip_world =
+                    t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
+                world_point_to_panel_local(
+                    &panel_world,
+                    tip_world,
+                    self.config.width_m,
+                    panel_height_m,
+                )
+            });
+            let interaction_locked = self.visibility.is_visible()
+                && touch_local_pt
+                    .is_some_and(|pt| is_point_in_interaction_zone(pt, &self.config.touch));
 
             let watch_ok = if !self.config.watch_gesture.enabled {
                 true
             } else if let Some(hmd) = tracking.hmd.as_ref() {
-                self.visibility
-                    .update(hmd, &panel_world, &self.config.watch_gesture)
+                self.visibility.update_with_interaction_lock(
+                    hmd,
+                    &panel_world,
+                    &self.config.watch_gesture,
+                    interaction_locked,
+                )
             } else {
+                self.visibility.reset();
                 false
             };
 
@@ -514,16 +569,7 @@ where
 
             visible_now = watch_ok && peer_ok;
 
-            if visible_now && let Some(t_pose) = touch_pose {
-                let tip_cfg = self.config.touch.fingertip_offset_m;
-                let tip_world =
-                    t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
-                let local_pt = world_point_to_panel_local(
-                    &panel_world,
-                    tip_world,
-                    self.config.width_m,
-                    panel_height_m,
-                );
+            if visible_now && let Some(local_pt) = touch_local_pt {
                 touch_update = self.touch.update(
                     Some(local_pt),
                     &self.last_targets,
@@ -537,6 +583,9 @@ where
                         .update(None, &self.last_targets, &self.config.touch, false, now);
             }
         } else {
+            // 装着側コントローラがロストした場合はヒステリシス状態をリセットし、
+            // 再検出時の誤判定を防ぐ。
+            self.visibility.reset();
             self.touch
                 .update(None, &self.last_targets, &self.config.touch, false, now);
         }
@@ -548,42 +597,86 @@ where
                     .trigger_haptic_pulse(t_idx, self.config.touch.haptic_pulse_us);
             }
             self.handle_touch_trigger(triggered_id);
+            self.urgent_upload = true;
         }
 
-        // 7. 視覚変化があれば再描画してテクスチャ転送
+        // 7. 視覚変化があればベースキャッシュ＋カーソル合成で再描画・転送
         let hover_changed = self.last_hovered_id != touch_update.hovered_id;
         let press_changed = self.last_cursor_pressing != touch_update.cursor_pressing;
+        let cursor_presence_changed =
+            self.last_cursor_uv.is_some() != touch_update.cursor_uv.is_some();
         let cursor_changed = cursor_moved_enough(self.last_cursor_uv, touch_update.cursor_uv);
 
-        if hover_changed || press_changed || cursor_changed {
+        if hover_changed {
             self.last_hovered_id = touch_update.hovered_id.clone();
-            self.last_cursor_uv = touch_update.cursor_uv;
-            self.last_cursor_pressing = touch_update.cursor_pressing;
             self.panel_dirty = true;
+            self.urgent_upload = true;
+        }
+        if press_changed || cursor_presence_changed {
+            self.last_cursor_pressing = touch_update.cursor_pressing;
+            self.last_cursor_uv = touch_update.cursor_uv;
+            self.cursor_dirty = true;
+            self.urgent_upload = true;
+        } else if cursor_changed {
+            self.last_cursor_uv = touch_update.cursor_uv;
+            self.cursor_dirty = true;
         }
 
-        if self.panel_dirty {
-            let rendered = self.render_current_panel();
-            self.last_targets = rendered.targets;
-            let upload =
+        if self.panel_dirty || self.cached_base_panel.is_none() {
+            let base = self.render_base_panel();
+            self.last_targets = base.targets.clone();
+            self.cached_base_panel = Some(base);
+            self.panel_dirty = false;
+            self.cursor_dirty = true;
+            self.urgent_upload = true;
+        }
+
+        let throttle_elapsed = self
+            .last_texture_upload
+            .is_none_or(|prev| now.duration_since(prev) >= CURSOR_UPLOAD_INTERVAL);
+        if self.cursor_dirty
+            && (self.urgent_upload || throttle_elapsed)
+            && let Some(base) = self.cached_base_panel.as_ref()
+        {
+            let upload = if let Some((u, v)) = self.last_cursor_uv {
+                let composed = self.renderer.compose_with_cursor(
+                    base,
+                    Some((u, v)),
+                    self.last_cursor_pressing,
+                );
                 self.backend
-                    .upload_rgba_texture(rendered.width, rendered.height, &rendered.rgba);
-            if let Err(e) = upload {
-                self.last_error = Some(e.to_string());
+                    .upload_rgba_texture(base.width, base.height, &composed)
             } else {
-                self.panel_dirty = false;
+                self.backend
+                    .upload_rgba_texture(base.width, base.height, &base.rgba)
+            };
+            match upload {
+                Ok(()) => {
+                    self.cursor_dirty = false;
+                    self.urgent_upload = false;
+                    self.last_texture_upload = Some(now);
+                }
+                Err(e) => {
+                    if frame_error.is_none() {
+                        frame_error = Some(e.to_string());
+                    }
+                    self.urgent_upload = true;
+                }
             }
         }
 
         // 8. 可視フラグが変わった場合のみ ShowOverlay / HideOverlay を発行
         if self.last_visible_sent != Some(visible_now) {
             if let Err(e) = self.backend.set_overlay_visible(visible_now) {
-                self.last_error = Some(e.to_string());
+                if frame_error.is_none() {
+                    frame_error = Some(e.to_string());
+                }
             } else {
                 self.last_visible_sent = Some(visible_now);
             }
         }
 
+        self.last_error = frame_error;
         self.sync_status_snapshot(visible_now);
     }
 
@@ -625,7 +718,23 @@ where
         });
     }
 
-    fn render_current_panel(&self) -> crate::renderer::RenderedPanel {
+    /// カーソルを除いた静的部分（背景・タブ・バッジ・ボタン・フッター）を描画する。
+    fn render_base_panel(&self) -> RenderedPanel {
+        let ctx = RenderContext {
+            spec: &self.spec,
+            peers: &self.last_peer_snapshot.peers,
+            active_peer_id: self.last_peer_snapshot.active_app_id.as_deref(),
+            mount_preset: self.config.mount_preset,
+            coexistence_mode: self.config.coexistence_mode,
+            external_conflicts: &self.external_conflicts,
+            hovered_id: self.last_hovered_id.as_deref(),
+            cursor_uv: None,
+            cursor_pressing: false,
+        };
+        self.renderer.render(&ctx)
+    }
+
+    fn render_current_panel(&self) -> RenderedPanel {
         let ctx = RenderContext {
             spec: &self.spec,
             peers: &self.last_peer_snapshot.peers,
@@ -796,6 +905,313 @@ mod tests {
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
         handle.stop();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    /// 決定論的フレーム検証用の可変モックバックエンド。
+    struct MockBackend {
+        connected: bool,
+        tracking: TrackingSnapshot,
+        fail_props_remaining: u32,
+        props_calls: u32,
+        upload_calls: u32,
+    }
+
+    impl MockBackend {
+        fn new(tracking: TrackingSnapshot) -> Self {
+            Self {
+                connected: true,
+                tracking,
+                fail_props_remaining: 0,
+                props_calls: 0,
+                upload_calls: 0,
+            }
+        }
+    }
+
+    impl OverlayBackend for MockBackend {
+        fn backend_name(&self) -> String {
+            "MockBackend".to_string()
+        }
+
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn try_connect(&mut self, _dll_override: Option<&str>) -> Result<(), OverlayError> {
+            self.connected = true;
+            Ok(())
+        }
+
+        fn disconnect(&mut self) {
+            self.connected = false;
+        }
+
+        fn ensure_overlay(&mut self, _key: &str, _name: &str) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn poll_tracking(&mut self) -> Result<TrackingSnapshot, OverlayError> {
+            Ok(self.tracking.clone())
+        }
+
+        fn set_overlay_transform_relative(
+            &mut self,
+            _device_index: u32,
+            _transform: &Mat34,
+        ) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_width_meters(&mut self, _width_m: f32) -> Result<(), OverlayError> {
+            self.props_calls += 1;
+            if self.fail_props_remaining > 0 {
+                self.fail_props_remaining -= 1;
+                return Err(OverlayError::OpenVrOverlay {
+                    op: "SetOverlayWidthInMeters",
+                    code: 10,
+                });
+            }
+            Ok(())
+        }
+
+        fn set_overlay_alpha(&mut self, _alpha: f32) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_sort_order(&mut self, _sort_order: u32) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn set_overlay_visible(&mut self, _visible: bool) -> Result<(), OverlayError> {
+            Ok(())
+        }
+
+        fn upload_rgba_texture(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _rgba: &[u8],
+        ) -> Result<(), OverlayError> {
+            self.upload_calls += 1;
+            Ok(())
+        }
+
+        fn trigger_haptic_pulse(&mut self, _device_index: u32, _duration_us: u16) {}
+
+        fn detect_external_overlays(&mut self, _extra_keys: &[String]) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn make_test_worker(
+        tag: &str,
+        config: OverlayConfig,
+        backend: MockBackend,
+    ) -> (
+        OverlayWorker<MockBackend, impl Fn(OverlayEvent)>,
+        std::path::PathBuf,
+    ) {
+        let dir_name = format!("toolkit_vr_worker_{tag}_{}", std::process::id());
+        let test_dir = std::env::temp_dir().join(dir_name);
+        let _ = std::fs::remove_dir_all(&test_dir);
+
+        let identity = AppIdentity {
+            app_id: format!("test-{tag}"),
+            display_name: "Test".to_string(),
+            short_label: "Test".to_string(),
+            accent_hex: "#006494".to_string(),
+        };
+        let spec = PanelSpec {
+            title: "Test".to_string(),
+            subtitle: "Sub".to_string(),
+            accent_hex: "#006494".to_string(),
+            badges: Vec::new(),
+            buttons: vec![OverlayButton {
+                id: "action".to_string(),
+                label: "Action".to_string(),
+                sub_label: None,
+                style: ButtonStyle::Primary,
+                active: false,
+                enabled: true,
+            }],
+            footer_note: None,
+        };
+        let mut cfg = config;
+        cfg.peer_dir = Some(test_dir.to_string_lossy().to_string());
+        let coordinator =
+            PeerCoordinator::new(identity.clone(), cfg.peer_dir.as_deref()).expect("coord");
+        let initial_status = OverlayRuntimeStatus {
+            running: true,
+            steamvr_connected: true,
+            backend_name: backend.backend_name(),
+            visible: false,
+            is_active_peer: true,
+            active_peer_id: Some(identity.app_id.clone()),
+            peers: Vec::new(),
+            external_conflicts: Vec::new(),
+            hovered_button_id: None,
+            mount_preset: cfg.mount_preset,
+            coexistence_mode: cfg.coexistence_mode,
+            last_error: None,
+        };
+        let shared_status = Arc::new(RwLock::new(initial_status.clone()));
+        let renderer = PanelRenderer::new();
+        let mut worker = OverlayWorker {
+            identity,
+            spec,
+            config: cfg,
+            backend,
+            renderer,
+            coordinator,
+            visibility: WatchVisibilityTracker::new(),
+            touch: TouchTracker::new(),
+            on_event: |_| {},
+            shared_status,
+            last_status: initial_status,
+            last_targets: Vec::new(),
+            panel_dirty: true,
+            cursor_dirty: true,
+            urgent_upload: true,
+            overlay_props_dirty: true,
+            cached_base_panel: None,
+            last_texture_upload: None,
+            last_visible_sent: None,
+            last_cursor_uv: None,
+            last_cursor_pressing: false,
+            last_hovered_id: None,
+            last_reconnect_attempt: None,
+            last_conflict_probe: None,
+            external_conflicts: Vec::new(),
+            last_peer_snapshot: CoordinationSnapshot {
+                peers: Vec::new(),
+                active_app_id: None,
+                is_active: true,
+                stack_index: 0,
+            },
+            last_error: None,
+        };
+        let base = worker.render_base_panel();
+        worker.last_targets = base.targets.clone();
+        worker.cached_base_panel = Some(base);
+        (worker, test_dir)
+    }
+
+    #[test]
+    fn props_failure_records_last_error_and_retries_until_success() {
+        let mut backend = MockBackend::new(TrackingSnapshot::default());
+        backend.fail_props_remaining = 1;
+        let (mut worker, test_dir) =
+            make_test_worker("props_retry", OverlayConfig::default(), backend);
+        let t0 = Instant::now();
+
+        // 1 フレーム目: SetOverlayWidthInMeters が失敗 -> last_error 記録、dirty 維持
+        worker.step_frame(t0);
+        assert!(worker.overlay_props_dirty);
+        assert!(
+            worker
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("SetOverlayWidthInMeters"))
+        );
+
+        // 2 フレーム目: 自動リトライが成功 -> dirty クリア、last_error クリア
+        worker.step_frame(t0 + Duration::from_millis(16));
+        assert!(!worker.overlay_props_dirty);
+        assert!(worker.last_error.is_none());
+        assert_eq!(worker.backend.props_calls, 2);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn controller_lost_resets_watch_visibility_tracker() {
+        // 腕時計を覗き込む姿勢（可視になる）
+        let left_ctrl =
+            Mat34::from_translation_euler_deg(Vec3::new(0.0, 1.38, -0.35), 0.0, -90.0, 0.0);
+        let tracking = TrackingSnapshot {
+            hmd: Some(Mat34::from_translation(0.0, 1.60, 0.0)),
+            left_controller_index: Some(1),
+            right_controller_index: None,
+            left_pose: Some(left_ctrl),
+            right_pose: None,
+        };
+        let (mut worker, test_dir) = make_test_worker(
+            "lost_reset",
+            OverlayConfig::default(),
+            MockBackend::new(tracking),
+        );
+        let t0 = Instant::now();
+
+        worker.step_frame(t0);
+        assert!(worker.visibility.is_visible());
+
+        // 装着コントローラロスト -> visibility がリセットされる
+        worker.backend.tracking.left_pose = None;
+        worker.step_frame(t0 + Duration::from_millis(16));
+        assert!(!worker.visibility.is_visible());
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn cursor_only_updates_throttle_to_20hz_and_press_uploads_immediately() {
+        let mut config = OverlayConfig::default();
+        config.watch_gesture.enabled = false;
+        config.touch.fingertip_offset_m = [0.0, 0.0, 0.0];
+
+        let left_pose = Mat34::from_translation(0.0, 1.2, -0.4);
+        let panel_w = config.width_m;
+        let panel_h = panel_w * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+        let mount_rel = compute_mount_matrix(
+            MountPreset::LeftInnerWrist,
+            &config.custom_offset,
+            0,
+            panel_h,
+        );
+        let panel_world = left_pose.mul_mat(&mount_rel);
+
+        let touch_at = |u: f32, v: f32, depth: f32| {
+            let lx = (u - 0.5) * panel_w;
+            let ly = (0.5 - v) * panel_h;
+            let p = panel_world.transform_point(Vec3::new(lx, ly, depth));
+            Mat34::from_translation(p.x, p.y, p.z)
+        };
+
+        // 初期ホバー位置（ボタン外・パネル内の上部余白 u=0.20, v=0.05, depth=3cm）
+        let tracking = TrackingSnapshot {
+            hmd: Some(Mat34::from_translation(0.0, 1.5, 0.0)),
+            left_controller_index: Some(1),
+            right_controller_index: Some(2),
+            left_pose: Some(left_pose),
+            right_pose: Some(touch_at(0.20, 0.05, 0.03)),
+        };
+        let (mut worker, test_dir) =
+            make_test_worker("throttle", config, MockBackend::new(tracking));
+        let t0 = Instant::now();
+
+        // 1 フレーム目: 初回転送
+        worker.step_frame(t0);
+        assert_eq!(worker.backend.upload_calls, 1);
+
+        // 16ms 後にカーソルだけ大きく移動 -> 50ms 未満なのでスロットルされ転送されない
+        worker.backend.tracking.right_pose = Some(touch_at(0.35, 0.05, 0.03));
+        worker.step_frame(t0 + Duration::from_millis(16));
+        assert_eq!(worker.backend.upload_calls, 1);
+
+        // 55ms 後（50ms 間隔経過）-> 2 回目の転送が行われる
+        worker.backend.tracking.right_pose = Some(touch_at(0.45, 0.05, 0.03));
+        worker.step_frame(t0 + Duration::from_millis(55));
+        assert_eq!(worker.backend.upload_calls, 2);
+
+        // さらに 16ms 後（スロットル期間内）に押下深度へ移行 -> 即時転送される
+        worker.backend.tracking.right_pose = Some(touch_at(0.45, 0.05, 0.005));
+        worker.step_frame(t0 + Duration::from_millis(71));
+        assert_eq!(worker.backend.upload_calls, 3);
+
+        worker.coordinator.cleanup();
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

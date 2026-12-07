@@ -166,23 +166,7 @@ impl PanelRenderer {
 
         // 6. 指先カーソルレティクル（最前面）
         if let Some((u, v)) = ctx.cursor_uv {
-            let cx = (u * PANEL_WIDTH as f32).round() as i32;
-            let cy = (v * PANEL_HEIGHT as f32).round() as i32;
-            let (ring_r, ring_col, core_col) = if ctx.cursor_pressing {
-                (
-                    11,
-                    ColorRgba::rgba(56, 189, 248, 250),
-                    ColorRgba::rgba(255, 255, 255, 255),
-                )
-            } else {
-                (
-                    15,
-                    ColorRgba::rgba(125, 211, 252, 220),
-                    ColorRgba::rgba(56, 189, 248, 220),
-                )
-            };
-            canvas.stroke_circle(cx, cy, ring_r, 3, ring_col);
-            canvas.fill_circle(cx, cy, 4, core_col);
+            draw_cursor_reticle(&mut canvas, u, v, ctx.cursor_pressing);
         }
 
         RenderedPanel {
@@ -191,6 +175,26 @@ impl PanelRenderer {
             rgba: canvas.pixels,
             targets,
         }
+    }
+
+    /// キャッシュ済みベースパネル RGBA に指先カーソルのみを合成した新しいバッファを返す。
+    ///
+    /// ホバーカーソルのみが動いたフレームでテキスト・背景の CPU 再描画を避けるために使用する。
+    pub fn compose_with_cursor(
+        &self,
+        base: &RenderedPanel,
+        cursor_uv: Option<(f32, f32)>,
+        cursor_pressing: bool,
+    ) -> Vec<u8> {
+        let mut canvas = Canvas {
+            width: base.width,
+            height: base.height,
+            pixels: base.rgba.clone(),
+        };
+        if let Some((u, v)) = cursor_uv {
+            draw_cursor_reticle(&mut canvas, u, v, cursor_pressing);
+        }
+        canvas.pixels
     }
 
     /// 描画済みパネルを PNG バイト列へエンコードする（デスクトップ UI プレビュー用）。
@@ -595,6 +599,27 @@ impl PanelRenderer {
             draw_text_fallback_ascii(canvas, text, x, y, scale, color);
         }
     }
+}
+
+/// キャンバス最前面に指先カーソルレティクルを描画する。
+fn draw_cursor_reticle(canvas: &mut Canvas, u: f32, v: f32, pressing: bool) {
+    let cx = (u * canvas.width as f32).round() as i32;
+    let cy = (v * canvas.height as f32).round() as i32;
+    let (ring_r, ring_col, core_col) = if pressing {
+        (
+            11,
+            ColorRgba::rgba(56, 189, 248, 250),
+            ColorRgba::rgba(255, 255, 255, 255),
+        )
+    } else {
+        (
+            15,
+            ColorRgba::rgba(125, 211, 252, 220),
+            ColorRgba::rgba(56, 189, 248, 220),
+        )
+    };
+    canvas.stroke_circle(cx, cy, ring_r, 3, ring_col);
+    canvas.fill_circle(cx, cy, 4, core_col);
 }
 
 /// 矩形ピクセル領域を UV タッチターゲットへ変換する。
