@@ -17,14 +17,14 @@ Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ラ�
 
 ```toml
 [dependencies]
-toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git" }
+toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git", tag = "v1.0.0-pre.3" }
 ```
 
 同梱フォントを無効化して OS フォントのみ使う場合：
 
 ```toml
 [dependencies]
-toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git", default-features = false }
+toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git", tag = "v1.0.0-pre.3", default-features = false }
 ```
 
 ## 同梱フォント（Noto Sans JP WOFF2）の生成手順
@@ -67,5 +67,5 @@ bun run ../toolkit-dev/tools/context.ts --cwd .
 
 ## ライセンス
 
-- クレート本体: `GPL-3.0-only`
+- クレート本体: [GNU General Public License v3.0 (`GPL-3.0-only`)](./LICENSE)
 - 同梱フォント（Noto Sans JP）: `SIL Open Font License 1.1`（[assets/fonts/OFL.txt](assets/fonts/OFL.txt)）

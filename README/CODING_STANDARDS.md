@@ -6,8 +6,8 @@
 
 共通の運用ルールおよび Rust の基本原則は、以下を参照してください：
 
-- 全プロジェクト共通規約: [`../docs/standards/common.md`](../docs/standards/common.md)
-- Rust 共通規約: [`../docs/standards/stack-rust-tauri.md`](../docs/standards/stack-rust-tauri.md)（セクション 1）
+- 全プロジェクト共通規約: [`../ankred-handler-one/standards/common.md`](../ankred-handler-one/standards/common.md)
+- Rust 共通規約: [`../ankred-handler-one/standards/stack-rust-tauri.md`](../ankred-handler-one/standards/stack-rust-tauri.md)（セクション 1）
 
 ---
 
