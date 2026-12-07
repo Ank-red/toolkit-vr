@@ -57,16 +57,20 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             TAG_NAME="${REF_NAME}"
           else
-            TAG_NAME="$(git describe --tags --abbrev=0)"
+            TAG_NAME="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+            if [ -z "${TAG_NAME}" ]; then
+              echo "::error::対象となる Git タグが見つかりません。先にタグを作成・push してから実行してください。"
+              exit 1
+            fi
           fi
 
-          IS_PRE="$(bunx github:Ank-red/toolkit-dev#v1.0.0-pre.4 release-notes --check-prerelease "${TAG_NAME}")"
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PRERELEASE}" = "true" ]; then
-            IS_PRE="true"
+          IS_PRE="$(bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.4 ank-release-notes --check-prerelease "${TAG_NAME}")"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            IS_PRE="${INPUT_PRERELEASE}"
           fi
 
           NOTES_FILE="$(mktemp)"
-          bunx github:Ank-red/toolkit-dev#v1.0.0-pre.4 release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
+          bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.4 ank-release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
           if [ ! -s "${NOTES_FILE}" ]; then
             echo "Release ${TAG_NAME}" > "${NOTES_FILE}"
           fi
