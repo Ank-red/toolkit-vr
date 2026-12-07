@@ -13,7 +13,7 @@ Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ラ�
 - **Noto Sans JP（WOFF2）同梱描画**: 純粋 Rust の WOFF2 デコーダ（`wuff`）＋ `fontdue` により、`assets/fonts/NotoSansJP-Medium.woff2` をバイナリへ省容量埋め込み＆初回起動時に 1 回だけ展開キャッシュします。フォント未配置・`default-features = false` の場合は OS フォント（Noto Sans JP 優先）へ自動フォールバックします。
 - **ゼロ CMake / 動的 OpenVR ロード**: `libloading` により実行時に `openvr_api.dll` または SteamVR 本体の `vrclient_x64.dll`（`openvrpaths.vrpath` から自動検出）を動的ロードするため、非 VR 環境でも起動クラッシュせず、ビルド時に CMake や C++ SDK も不要です。
 
-## 組み込み例（`Cargo.toml`）
+## 組み込み例（`Cargo.toml` / MSRV: Rust 1.90+）
 
 ```toml
 [dependencies]
@@ -67,5 +67,5 @@ bun run ../toolkit-dev/tools/context.ts --cwd .
 
 ## ライセンス
 
-- クレート本体: [GNU General Public License v3.0 (`GPL-3.0-only`)](./LICENSE)
+- クレート本体: デュアルライセンス **`MPL-2.0 OR GPL-3.0-only`**（利用者の選択によりいずれかを適用。詳細は [LICENSE](./LICENSE)・[LICENSE-MPL-2.0](./LICENSE-MPL-2.0)・[LICENSE-GPL-3.0](./LICENSE-GPL-3.0) を参照）
 - 同梱フォント（Noto Sans JP）: `SIL Open Font License 1.1`（[assets/fonts/OFL.txt](assets/fonts/OFL.txt)）

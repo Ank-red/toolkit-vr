@@ -31,4 +31,6 @@
   - OpenVR C ABI と対応する構造体には `#[repr(C)]` とサイズ検証ユニットテスト（`openvr_abi_struct_sizes_match_c_spec`）を必ず維持する。
 - **非 VR 環境での安全な動作**: SteamVR 未起動・ランタイム未検出時もパニックさせず、エラー型または未接続状態として安全に返す。
 - **feature 互換性の維持**: `default-features = false`（同梱フォント無効）でもコンパイルおよび OS フォントフォールバックが正常に動作することを保つ。
+- **MSRV と暫定デュアルライセンスの維持**: `Cargo.toml` の `edition = "2024"`・`rust-version = "1.90"`・`license = "MPL-2.0 OR GPL-3.0-only"`、およびルート直下の `LICENSE` / `LICENSE-MPL-2.0` / `LICENSE-GPL-3.0` を整合維持する。
+- **公開 API 後方互換と `OverlayRuntimeStatus` の `Eq` 維持**: `OverlayConfig` 等へ設定項目を追加する場合は必ず `#[serde(default)]` を付与し、旧 JSON 設定からのデシリアライズ互換を保つ。`OverlayRuntimeStatus` は `Eq` derive を維持するため `f32` を直接持たせず、浮動小数点を含む詳細診断値は専用構造体へ分離する。
 - **ロックファイル運用**: ライブラリクレートのため `Cargo.lock` は `.gitignore` 対象とする。

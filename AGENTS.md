@@ -23,7 +23,8 @@
 
 - **アプリ非依存の維持**: Tauri や特定アプリ（Machirun Beluga / Driver 等）の業務ロジック・依存を持ち込まない。
 - **ゼロ CMake / 動的ロードの維持**: OpenVR 連携は `libloading` による実行時動的ロードを維持し、ビルド時に CMake や C++ SDK を要求しない。非 VR 環境でもパニック・クラッシュしない安全なフォールバックを保つこと。
-- **公開 API の互換性**: 下流アプリからタグ固定で参照されるため、公開型・トレイト・`OverlayConfig` 等の破壊的変更時は事前に影響を確認する。
+- **公開 API の互換性**: 下流アプリからタグ固定で参照されるため、公開型・トレイト・`OverlayConfig` 等の破壊的変更時は事前に影響を確認する。`OverlayConfig` 等へ新規フィールドを追加する際は必ず `#[serde(default)]` を付与し、`OverlayRuntimeStatus` は既存の `Eq` derive を維持する（`f32` は別構造体 `OverlayDiagnostics` へ分離する）。
+- **ライセンス・MSRV 統一**: 本クレートは `rust-version = "1.90"`（`edition = "2024"`）および暫定デュアルライセンス `MPL-2.0 OR GPL-3.0-only`（`LICENSE`・`LICENSE-MPL-2.0`・`LICENSE-GPL-3.0`）を維持する。
 
 ## 4. 検証ゲート（完了報告前に必須実行）
 
