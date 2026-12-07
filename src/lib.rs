@@ -15,12 +15,16 @@ pub mod math;
 pub mod renderer;
 pub mod types;
 
-pub use backend::{NullBackend, OverlayBackend, TrackingSnapshot};
+pub use backend::{
+    NullBackend, OverlayBackend, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
+    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
+};
 pub use error::OverlayError;
 pub use manager::{VrOverlayHandle, VrOverlayManager};
 pub use renderer::{PANEL_HEIGHT, PANEL_WIDTH, has_bundled_font};
 pub use types::{
     AppIdentity, BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, CustomOffset, HandSide,
-    MountPreset, OverlayButton, OverlayConfig, OverlayEvent, OverlayRuntimeStatus, PanelSpec,
-    PeerInfo, StatusBadge, TouchConfig, WatchGestureConfig,
+    MountPreset, OverlayButton, OverlayConfig, OverlayDiagnostics, OverlayEvent,
+    OverlayRuntimeStatus, PanelSpec, PeerInfo, PoseDiagnostics, StatusBadge, TouchConfig,
+    WatchGestureConfig,
 };

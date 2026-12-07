@@ -5,6 +5,33 @@ use std::time::{Duration, Instant};
 use crate::math::{Mat34, PanelLocalPoint, angle_between_deg};
 use crate::types::{TouchConfig, WatchGestureConfig};
 
+/// 腕時計チラ見判定で算出された距離と角度の計測値。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WatchGestureMetrics {
+    /// HMD とパネル中心間の距離 [m]。
+    pub distance_m: f32,
+    /// パネル前面法線と HMD 方向ベクトル間の角度 [deg]。
+    pub normal_angle_deg: f32,
+    /// HMD 視線ベクトルとパネル方向ベクトル間の角度 [deg]。
+    pub gaze_angle_deg: f32,
+}
+
+/// HMD とパネルのワールド姿勢からチラ見距離・法線角度・視線角度を算出する。
+pub fn compute_watch_gesture_metrics(
+    hmd_world: &Mat34,
+    panel_world: &Mat34,
+) -> WatchGestureMetrics {
+    let hmd_pos = hmd_world.position();
+    let panel_pos = panel_world.position();
+    let to_hmd = hmd_pos - panel_pos;
+    let to_panel = panel_pos - hmd_pos;
+    WatchGestureMetrics {
+        distance_m: to_hmd.length(),
+        normal_angle_deg: angle_between_deg(panel_world.normal_pos_z(), to_hmd),
+        gaze_angle_deg: angle_between_deg(hmd_world.forward_neg_z(), to_panel),
+    }
+}
+
 /// 腕時計を見るジェスチャーによる表示・非表示をヒステリシス付きで管理する。
 #[derive(Debug, Clone, Default)]
 pub struct WatchVisibilityTracker {
@@ -53,14 +80,10 @@ impl WatchVisibilityTracker {
             return true;
         }
 
-        let hmd_pos = hmd_world.position();
-        let panel_pos = panel_world.position();
-        let to_hmd = hmd_pos - panel_pos;
-        let to_panel = panel_pos - hmd_pos;
-        let dist = to_hmd.length();
-
-        let normal_angle = angle_between_deg(panel_world.normal_pos_z(), to_hmd);
-        let gaze_angle = angle_between_deg(hmd_world.forward_neg_z(), to_panel);
+        let metrics = compute_watch_gesture_metrics(hmd_world, panel_world);
+        let dist = metrics.distance_m;
+        let normal_angle = metrics.normal_angle_deg;
+        let gaze_angle = metrics.gaze_angle_deg;
 
         if self.visible {
             let too_close = dist < cfg.min_distance_m * 0.7;

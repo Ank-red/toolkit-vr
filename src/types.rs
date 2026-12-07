@@ -337,6 +337,14 @@ impl Default for TouchConfig {
     }
 }
 
+fn default_auto_evade_external() -> bool {
+    true
+}
+
+fn default_evade_sort_order_boost() -> u32 {
+    200
+}
+
 /// オーバーレイ動作設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -367,6 +375,19 @@ pub struct OverlayConfig {
     pub peer_dir: Option<String>,
     /// 追加で干渉検知したい外部 OpenVR オーバーレイキー一覧。
     pub extra_external_keys: Vec<String>,
+    /// 外部オーバーレイ（OVR Toolkit / XSOverlay 等）との手首競合検知時に
+    /// `LeftInnerWrist` から `LeftForearm` へ自動退避するかどうか（既定 `true`）。
+    #[serde(default = "default_auto_evade_external")]
+    pub auto_evade_external: bool,
+    /// 外部競合・自動退避時に `sort_order` へ加算する描画優先度ブースト値（既定 `200`）。
+    #[serde(default = "default_evade_sort_order_boost")]
+    pub evade_sort_order_boost: u32,
+    /// 実機デバッグ診断モードを有効化するかどうか（既定 `false`）。
+    #[serde(default)]
+    pub diagnostics_enabled: bool,
+    /// 実機デバッグ診断ログの出力先ファイルパス（任意。`.jsonl` 末尾で JSON Lines 出力）。
+    #[serde(default)]
+    pub diagnostics_log_path: Option<String>,
 }
 
 impl Default for OverlayConfig {
@@ -384,6 +405,10 @@ impl Default for OverlayConfig {
             openvr_dll_path: None,
             peer_dir: None,
             extra_external_keys: Vec::new(),
+            auto_evade_external: default_auto_evade_external(),
+            evade_sort_order_boost: default_evade_sort_order_boost(),
+            diagnostics_enabled: false,
+            diagnostics_log_path: None,
         }
     }
 }
@@ -410,6 +435,158 @@ pub struct PeerInfo {
     pub updated_at_ms: u64,
 }
 
+/// デバイスまたはパネルの 3D ワールド姿勢診断情報。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoseDiagnostics {
+    /// ワールド座標位置 `[x, y, z]` [m]。
+    pub position_m: [f32; 3],
+    /// ローカル前方ベクトル（`-Z`、HMD 視線またはコントローラ前方）。
+    pub forward: [f32; 3],
+    /// ローカル前面法線ベクトル（`+Z`、パネル正面方向）。
+    pub normal: [f32; 3],
+    /// ローカル上方向ベクトル（`+Y`）。
+    pub up: [f32; 3],
+    /// 生の OpenVR 3x4 行優先変換行列。
+    pub matrix: [[f32; 4]; 3],
+}
+
+impl PoseDiagnostics {
+    /// OpenVR 互換 3x4 行優先変換行列から姿勢診断情報を構築する。
+    pub const fn from_matrix(m: [[f32; 4]; 3]) -> Self {
+        Self {
+            position_m: [m[0][3], m[1][3], m[2][3]],
+            forward: [-m[0][2], -m[1][2], -m[2][2]],
+            normal: [m[0][2], m[1][2], m[2][2]],
+            up: [m[0][1], m[1][1], m[2][1]],
+            matrix: m,
+        }
+    }
+}
+
+/// 実機デバッグ診断モード向けのフレーム詳細スナップショット（`f32` 値を直接保持）。
+///
+/// [`OverlayRuntimeStatus`] の `Eq` derive を維持するため、浮動小数点の生計測値はこちらへ分離する。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayDiagnostics {
+    /// スナップショット取得 UNIX 時刻 [ms]。
+    pub timestamp_unix_ms: u64,
+    /// SteamVR / OpenVR に接続中かどうか。
+    pub steamvr_connected: bool,
+    /// 使用中バックエンド名。
+    pub backend_name: String,
+    /// 現在 VR 空間上で可視状態かどうか。
+    pub visible: bool,
+    /// 設定上の装着プリセット。
+    pub configured_mount_preset: MountPreset,
+    /// 自動退避適用後の実効装着プリセット。
+    pub effective_mount_preset: MountPreset,
+    /// 外部オーバーレイ競合により現在自動退避中かどうか。
+    pub auto_evaded: bool,
+    /// 競合ブースト適用後の実効 `sort_order`。
+    pub effective_sort_order: u32,
+    /// HMD ワールド姿勢。
+    pub hmd_pose: Option<PoseDiagnostics>,
+    /// 左手コントローラの OpenVR デバイスインデックス。
+    pub left_controller_index: Option<u32>,
+    /// 右手コントローラの OpenVR デバイスインデックス。
+    pub right_controller_index: Option<u32>,
+    /// 左手コントローラワールド姿勢。
+    pub left_controller_pose: Option<PoseDiagnostics>,
+    /// 右手コントローラワールド姿勢。
+    pub right_controller_pose: Option<PoseDiagnostics>,
+    /// オーバーレイパネルのワールド姿勢。
+    pub panel_world_pose: Option<PoseDiagnostics>,
+    /// 反対手仮想指先のパネルローカル U 座標（左端 `0.0` .. 右端 `1.0`）。
+    pub touch_local_u: Option<f32>,
+    /// 反対手仮想指先のパネルローカル V 座標（上端 `0.0` .. 下端 `1.0`）。
+    pub touch_local_v: Option<f32>,
+    /// 反対手仮想指先のパネル前面法線距離 [m]（前面が正、裏抜けが負）。
+    pub touch_depth_m: Option<f32>,
+    /// ホバー圏内または押下中によるチラ見ロック状態かどうか。
+    pub interaction_locked: bool,
+    /// 現在パネル面に押し込み中かどうか。
+    pub cursor_pressing: bool,
+    /// 現在ホバー中のターゲット ID。
+    pub hovered_button_id: Option<String>,
+    /// HMD とパネル中心の距離 [m]。
+    pub watch_distance_m: Option<f32>,
+    /// パネル前面法線と HMD 方向ベクトル間の角度 [deg]。
+    pub watch_normal_angle_deg: Option<f32>,
+    /// HMD 視線ベクトルとパネル方向ベクトル間の角度 [deg]。
+    pub watch_gaze_angle_deg: Option<f32>,
+    /// 検出されている外部オーバーレイ表示名一覧。
+    pub external_conflicts: Vec<String>,
+    /// 同一手上で検出されている対応ピア一覧。
+    pub peers: Vec<PeerInfo>,
+    /// 自アプリがアクティブピアかどうか。
+    pub is_active_peer: bool,
+    /// 現在のアクティブピア ID。
+    pub active_peer_id: Option<String>,
+    /// `StackedOffset` モード時の並び順インデックス。
+    pub stack_index: usize,
+    /// 1 行のフォーマット済み診断要約。
+    pub summary: String,
+}
+
+impl OverlayDiagnostics {
+    /// 現在の診断フィールドから人間可読な 1 行要約を生成する。
+    pub fn format_summary(&self) -> String {
+        let fmt_pose = |name: &str, pose: Option<PoseDiagnostics>| -> String {
+            match pose {
+                Some(p) => format!(
+                    "{name}=[{:.3},{:.3},{:.3}]",
+                    p.position_m[0], p.position_m[1], p.position_m[2]
+                ),
+                None => format!("{name}=none"),
+            }
+        };
+
+        let watch = match (
+            self.watch_distance_m,
+            self.watch_normal_angle_deg,
+            self.watch_gaze_angle_deg,
+        ) {
+            (Some(dist), Some(norm), Some(gaze)) => format!(
+                "watch=(dist={dist:.3}m,norm={norm:.1}deg,gaze={gaze:.1}deg,lock={})",
+                self.interaction_locked
+            ),
+            _ => format!("watch=none(lock={})", self.interaction_locked),
+        };
+
+        let touch = match (self.touch_local_u, self.touch_local_v, self.touch_depth_m) {
+            (Some(u), Some(v), Some(depth)) => format!(
+                "touch=(u={u:.3},v={v:.3},depth={depth:.3}m,press={},hover={})",
+                self.cursor_pressing,
+                self.hovered_button_id.as_deref().unwrap_or("-")
+            ),
+            _ => "touch=none".to_string(),
+        };
+
+        let conflicts = if self.external_conflicts.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", self.external_conflicts.join(","))
+        };
+
+        format!(
+            "conn={} vis={} mount={:?}(cfg={:?},evaded={},sort={}) {} {} {} {} {} conflicts={conflicts}",
+            self.steamvr_connected,
+            self.visible,
+            self.effective_mount_preset,
+            self.configured_mount_preset,
+            self.auto_evaded,
+            self.effective_sort_order,
+            fmt_pose("hmd", self.hmd_pose),
+            fmt_pose("ctrlL", self.left_controller_pose),
+            fmt_pose("ctrlR", self.right_controller_pose),
+            watch,
+            touch,
+        )
+    }
+}
+
 /// オーバーレイの現在ランタイム状態スナップショット。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -432,12 +609,21 @@ pub struct OverlayRuntimeStatus {
     pub external_conflicts: Vec<String>,
     /// 現在ホバー中のボタン ID。
     pub hovered_button_id: Option<String>,
-    /// 現在の装着プリセット。
+    /// 設定上の装着プリセット。
     pub mount_preset: MountPreset,
+    /// 外部競合時の自動退避を反映した実効装着プリセット。
+    #[serde(default)]
+    pub effective_mount_preset: MountPreset,
+    /// 外部オーバーレイ競合により現在自動退避中かどうか。
+    #[serde(default)]
+    pub auto_evaded: bool,
     /// 現在の共存モード。
     pub coexistence_mode: CoexistenceMode,
     /// 直近のエラー・接続待ち理由。
     pub last_error: Option<String>,
+    /// 実機デバッグ診断モード有効時のフォーマット済み要約（`Eq` 維持のため文字列化）。
+    #[serde(default)]
+    pub diagnostics_summary: Option<String>,
 }
 
 /// ホストアプリへ通知されるオーバーレイイベント。
@@ -466,4 +652,148 @@ pub enum OverlayEvent {
     },
     /// ランタイム状態が変化した。
     StatusChanged(OverlayRuntimeStatus),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_eq_trait<T: Eq>(_value: &T) {}
+
+    #[test]
+    fn overlay_config_deserializes_legacy_json_with_defaults() {
+        let legacy_json = r#"{
+            "widthM": 0.16,
+            "alpha": 0.9,
+            "sortOrder": 80,
+            "mountPreset": "leftInnerWrist",
+            "coexistenceMode": "exclusiveTab",
+            "customOffset": {
+                "xM": 0.0,
+                "yM": 0.0,
+                "zM": 0.0,
+                "pitchDeg": 0.0,
+                "yawDeg": 0.0,
+                "rollDeg": 0.0
+            },
+            "watchGesture": {
+                "enabled": true,
+                "showNormalAngleDeg": 55.0,
+                "hideNormalAngleDeg": 65.0,
+                "showGazeAngleDeg": 45.0,
+                "hideGazeAngleDeg": 55.0,
+                "minDistanceM": 0.15,
+                "maxDistanceM": 0.85
+            },
+            "touch": {
+                "hoverDepthM": 0.045,
+                "pressDepthM": 0.012,
+                "releaseDepthM": 0.025,
+                "debounceMs": 350,
+                "hapticPulseUs": 1800,
+                "fingertipOffsetM": [0.0, 0.0, -0.055]
+            },
+            "openvrDllPath": null,
+            "peerDir": null,
+            "extraExternalKeys": []
+        }"#;
+
+        let parsed: OverlayConfig = serde_json::from_str(legacy_json).expect("legacy json parse");
+        assert!((parsed.width_m - 0.16).abs() < 1e-6);
+        assert_eq!(parsed.sort_order, 80);
+        assert!(parsed.auto_evade_external);
+        assert_eq!(parsed.evade_sort_order_boost, 200);
+        assert!(!parsed.diagnostics_enabled);
+        assert!(parsed.diagnostics_log_path.is_none());
+        assert!(parsed.font_path.is_none());
+        assert!((parsed.touch.press_min_depth_m - (-0.045)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overlay_runtime_status_maintains_eq_and_legacy_json_compat() {
+        let legacy_status_json = r#"{
+            "running": true,
+            "steamvrConnected": true,
+            "backendName": "NullBackend",
+            "visible": false,
+            "isActivePeer": true,
+            "activePeerId": "app-a",
+            "peers": [],
+            "externalConflicts": ["OVR Toolkit"],
+            "hoveredButtonId": null,
+            "mountPreset": "leftInnerWrist",
+            "coexistenceMode": "exclusiveTab",
+            "lastError": null
+        }"#;
+
+        let status: OverlayRuntimeStatus =
+            serde_json::from_str(legacy_status_json).expect("legacy status parse");
+        assert_eq_trait(&status);
+        assert_eq!(status.effective_mount_preset, MountPreset::LeftInnerWrist);
+        assert!(!status.auto_evaded);
+        assert!(status.diagnostics_summary.is_none());
+
+        let mut other = status.clone();
+        other.diagnostics_summary = Some("vis=true mount=LeftForearm".to_string());
+        assert_ne!(status, other);
+    }
+
+    #[test]
+    fn overlay_diagnostics_format_summary_and_serde_roundtrip() {
+        let mut diag = OverlayDiagnostics {
+            timestamp_unix_ms: 1_733_560_000_123,
+            steamvr_connected: true,
+            backend_name: "MockBackend".to_string(),
+            visible: true,
+            configured_mount_preset: MountPreset::LeftInnerWrist,
+            effective_mount_preset: MountPreset::LeftForearm,
+            auto_evaded: true,
+            effective_sort_order: 250,
+            hmd_pose: Some(PoseDiagnostics::from_matrix([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 1.6],
+                [0.0, 0.0, 1.0, 0.0],
+            ])),
+            left_controller_index: Some(1),
+            right_controller_index: Some(2),
+            left_controller_pose: Some(PoseDiagnostics::from_matrix([
+                [1.0, 0.0, 0.0, -0.1],
+                [0.0, 1.0, 0.0, 1.35],
+                [0.0, 0.0, 1.0, -0.35],
+            ])),
+            right_controller_pose: None,
+            panel_world_pose: None,
+            touch_local_u: Some(0.5),
+            touch_local_v: Some(0.35),
+            touch_depth_m: Some(0.008),
+            interaction_locked: true,
+            cursor_pressing: true,
+            hovered_button_id: Some("record".to_string()),
+            watch_distance_m: Some(0.412),
+            watch_normal_angle_deg: Some(14.5),
+            watch_gaze_angle_deg: Some(9.2),
+            external_conflicts: vec!["OVR Toolkit".to_string()],
+            peers: Vec::new(),
+            is_active_peer: true,
+            active_peer_id: Some("test-app".to_string()),
+            stack_index: 0,
+            summary: String::new(),
+        };
+        diag.summary = diag.format_summary();
+
+        assert!(diag.summary.contains("mount=LeftForearm"));
+        assert!(diag.summary.contains("evaded=true"));
+        assert!(diag.summary.contains("sort=250"));
+        assert!(diag.summary.contains("u=0.500,v=0.350,depth=0.008m"));
+        assert!(
+            diag.summary
+                .contains("dist=0.412m,norm=14.5deg,gaze=9.2deg")
+        );
+        assert!(diag.summary.contains("conflicts=[OVR Toolkit]"));
+
+        let json = serde_json::to_string(&diag).expect("serialize diagnostics");
+        let restored: OverlayDiagnostics =
+            serde_json::from_str(&json).expect("deserialize diagnostics");
+        assert_eq!(restored, diag);
+    }
 }

@@ -9,7 +9,8 @@ Tauri や特定アプリの業務ロジックに依存しない純粋 Rust ラ�
 - **反対の手による物理タッチ操作**: 反対側コントローラ先端のパネルローカル座標 `(u, v, depth)` からホバー・押し込み・デバウンス・離脱ラッチを判定し、触覚ハプティクスを返します。VR アプリ側へのトリガー誤爆が起きません。
 - **2 階層の競合回避システム**:
   1. **本クレート採用アプリ間**: `%LOCALAPPDATA%/toolkit-vr/peers/` を介して複数アプリを自動検知し、同じ手に競合した場合はパネル上部にアプリ切替タブ（排他タブ表示 / 肘側スタック並列表示）を自動生成します。
-  2. **外部オーバーレイ（VRCX-0 / XSOverlay / OVR Toolkit 等）**: パネル下部のワンタッチ切替バーから装着プリセット（左手首内側 / 左前腕・肘寄り / 左手甲 / 右手首内側）と XYZ 微調整を即座に切り替えられます。
+  2. **外部オーバーレイ（VRCX-0 / XSOverlay / OVR Toolkit 等）**: 手首競合検知時に `LeftInnerWrist` → `LeftForearm` へ自動退避＋描画順ブースト（`auto_evade_external` / `evade_sort_order_boost`）し、`SetOverlayFlag` による描画順・レーザー干渉抑止も適用。パネル下部のワンタッチ切替バーから手動で装着プリセットと XYZ 微調整を即座に切り替えられます。
+- **実機デバッグ診断モード**: `diagnostics_enabled` / `diagnostics_log_path` により、HMD・コントローラ姿勢・パネルローカル `(u, v, depth_m)`・チラ見角度／距離・競合状態を `VrOverlayHandle::diagnostics()` やログファイル（`.log` / `.jsonl`）へ出力できます。
 - **Noto Sans JP（WOFF2）同梱描画**: 純粋 Rust の WOFF2 デコーダ（`wuff`）＋ `fontdue` により、`assets/fonts/NotoSansJP-Medium.woff2` をバイナリへ省容量埋め込み＆初回起動時に 1 回だけ展開キャッシュします。フォント未配置・`default-features = false` の場合は OS フォント（Noto Sans JP 優先）へ自動フォールバックします。
 - **ゼロ CMake / 動的 OpenVR ロード**: `libloading` により実行時に `openvr_api.dll` または SteamVR 本体の `vrclient_x64.dll`（`openvrpaths.vrpath` から自動検出）を動的ロードするため、非 VR 環境でも起動クラッシュせず、ビルド時に CMake や C++ SDK も不要です。
 
