@@ -2,18 +2,28 @@ name: Release
 
 on:
   push:
+    branches:
+      - prime
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       prerelease:
-        description: "プレリリースとして公開する"
+        description: "プレリリース判定（auto: タグから自動判定 / true / false）"
         required: false
-        default: false
-        type: boolean
+        default: "auto"
+        type: choice
+        options:
+          - "auto"
+          - "true"
+          - "false"
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -25,52 +35,121 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-
-      - name: Format check
-        run: cargo fmt --check
-
-      - name: Clippy lint
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Create or update GitHub Release
+      - name: Resolve release target
+        id: target
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          if [ "${EVENT_NAME}" = "push" ]; then
-            TAG_NAME="${REF_NAME}"
+          if [ "${EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_FULL}" = "refs/heads/prime" ]; then
+            VER="$(awk '
+              /^\[package\][[:space:]]*$/ { in_pkg=1; next }
+              /^\[/ { in_pkg=0 }
+              in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
+                line=$0
+                sub(/^[^"]*"/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                exit
+              }
+            ' Cargo.toml)"
+
+            if [ -z "${VER}" ] || ! printf '%s' "${VER}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'; then
+              echo "Cargo.toml の version (${VER:-未取得}) はプレリリース SemVer ではないため自動リリースをスキップします。"
+              echo "should_release=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+
+            TAG_NAME="v${VER}"
+            if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              echo "タグ ${TAG_NAME} は既に存在するため自動リリースをスキップします。"
+              echo "should_release=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+
+            echo "未タグのプレリリース ${TAG_NAME} を検出しました。検証後にタグ作成・リリース公開を行います。"
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "create_tag=true" >> "${GITHUB_OUTPUT}"
+            echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "create_tag=false" >> "${GITHUB_OUTPUT}"
+            echo "tag_name=${REF_NAME}" >> "${GITHUB_OUTPUT}"
           else
             TAG_NAME="$(git describe --tags --abbrev=0 2>/dev/null || true)"
             if [ -z "${TAG_NAME}" ]; then
               echo "::error::対象となる Git タグが見つかりません。先にタグを作成・push してから実行してください。"
               exit 1
             fi
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "create_tag=false" >> "${GITHUB_OUTPUT}"
+            echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
           fi
 
-          IS_PRE="$(bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.4 ank-release-notes --check-prerelease "${TAG_NAME}")"
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+      - name: Setup Rust stable
+        if: steps.target.outputs.should_release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        if: steps.target.outputs.should_release == 'true'
+        uses: swatinem/rust-cache@v2
+
+      - name: Format check
+        if: steps.target.outputs.should_release == 'true'
+        run: cargo fmt --check
+
+      - name: Clippy lint
+        if: steps.target.outputs.should_release == 'true'
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        if: steps.target.outputs.should_release == 'true'
+        run: cargo test
+
+      - name: Run tests (no default features)
+        if: steps.target.outputs.should_release == 'true'
+        run: cargo test --no-default-features
+
+      - name: Setup Bun
+        if: steps.target.outputs.should_release == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Create and push annotated tag for prerelease
+        if: steps.target.outputs.should_release == 'true' && steps.target.outputs.create_tag == 'true'
+        env:
+          TAG_NAME: ${{ steps.target.outputs.tag_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG_NAME}" -m "Release ${TAG_NAME}"
+          git push origin "refs/tags/${TAG_NAME}"
+
+      - name: Create or update GitHub Release
+        if: steps.target.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_TAG: ${{ steps.target.outputs.tag_name }}
+          CREATE_TAG: ${{ steps.target.outputs.create_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          TAG_NAME="${TARGET_TAG}"
+
+          if [ "${CREATE_TAG}" = "true" ]; then
+            IS_PRE="true"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && { [ "${INPUT_PRERELEASE}" = "true" ] || [ "${INPUT_PRERELEASE}" = "false" ]; }; then
             IS_PRE="${INPUT_PRERELEASE}"
+          else
+            IS_PRE="$(bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.7 ank-release-notes --check-prerelease "${TAG_NAME}")"
           fi
 
           NOTES_FILE="$(mktemp)"
-          bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.4 ank-release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
+          bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.7 ank-release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
           if [ ! -s "${NOTES_FILE}" ]; then
             echo "Release ${TAG_NAME}" > "${NOTES_FILE}"
           fi

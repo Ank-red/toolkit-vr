@@ -5,10 +5,10 @@
 本リポジトリでは、共通管理リポジトリ `ankred-handler-one`（並列パス `../ankred-handler-one/`）の以下ルールを適用する。
 ※個別ルールと競合する場合は、本ファイルおよび本リポジトリ内の仕様書を優先する。
 
-- 行動・運用ルール: [`../ankred-handler-one/COMMON_AGENTS.md`](../ankred-handler-one/COMMON_AGENTS.md)
-- 共通コーディング規約: [`../ankred-handler-one/standards/common.md`](../ankred-handler-one/standards/common.md)
+- 行動・運用ルール: `../ankred-handler-one/COMMON_AGENTS.md`（ローカル並列配置時のみ参照）
+- 共通コーディング規約: `../ankred-handler-one/standards/common.md`（ローカル並列配置時のみ参照）
 - 適用スタック規約:
-  - [`../ankred-handler-one/standards/stack-rust-tauri.md`](../ankred-handler-one/standards/stack-rust-tauri.md)（1. Rust 共通規約）
+  - `../ankred-handler-one/standards/stack-rust-tauri.md`（1. Rust 共通規約・ローカル並列配置時のみ参照）
 
 ※単体リポジトリのみを開いており `../ankred-handler-one/` が存在しない場合は、本ファイルと [`README/CODING_STANDARDS.md`](./README/CODING_STANDARDS.md) に従って作業すること。
 
@@ -17,6 +17,7 @@
 **toolkit-vr** は、SteamVR / OpenVR 向けの腕時計型オーバーレイを提供する純粋 Rust ライブラリクレート（物理タッチ・腕時計ジェスチャー・複数アプリ競合回避対応）。
 
 - 機能概要・組み込み手順: [`README.md`](./README.md)
+- 開発・リリース手順: [`README/DEVELOPMENT.md`](./README/DEVELOPMENT.md)
 - 固有コーディング規約: [`README/CODING_STANDARDS.md`](./README/CODING_STANDARDS.md)
 
 ## 3. リポジトリ固有の境界制約
@@ -33,3 +34,4 @@
 - フォーマット確認: `cargo fmt --check`
 - Lint 検証: `cargo clippy --all-targets -- -D warnings`
 - テスト: `cargo test`
+- デフォルト feature 無効テスト: `cargo test --no-default-features`

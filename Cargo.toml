@@ -1,6 +1,6 @@
 [package]
 name = "toolkit-vr"
-version = "1.0.0-pre.4"
+version = "1.0.0-pre.5"
 edition = "2024"
 rust-version = "1.90"
 authors = ["ANKRED"]

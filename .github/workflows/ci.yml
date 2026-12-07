@@ -11,10 +11,19 @@ on:
       - prime
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
-    name: Format, Clippy & Test
-    runs-on: ubuntu-latest
+    name: Format, Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,3 +44,6 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+      - name: Run tests (no default features)
+        run: cargo test --no-default-features
