@@ -1,5 +1,11 @@
 # 更新履歴
 
+## [1.0.0-pre.6] - 2026-12-08
+
+### 🐛 修正
+
+- OpenVR プロセスグローバルセッション排他ガード、Windows `LoadLibraryExW` CWD 除外（DLL Hijacking 防止）＆ UNC 拒否、C ABI `TrackedDevicePose` の `u8` 化、`SetOverlayFlag` ベストエフォート化、非手首外部オーバーレイの自動退避除外、およびピア走査スロットリングを統合収録 ([`0b0b147`](https://github.com/Ank-red/toolkit-vr/commit/0b0b147))
+
 ## [1.0.0-pre.5] - 2026-12-07
 
 ### 🐛 修正
