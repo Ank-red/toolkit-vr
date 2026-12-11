@@ -87,14 +87,13 @@ bunx -p wawoff2 woff2_compress.js `
 2. **`v*` タグの push**: 安定版リリース（例: `v1.0.0`）または手動タグ push 時に検証通過後 GitHub Release を作成・更新します。
 3. **`workflow_dispatch`**: 最新タグに対して `prerelease`（`auto` / `true` / `false`）を指定して手動再生成できます。
 
-### ローカルでの CHANGELOG / コンテキスト生成（`@ankred/toolkit-dev` 隣接実行）
+### ローカルでの CHANGELOG 生成（`@ankred/toolkit-dev` 隣接実行）
 
 本リポジトリは Pure Rust クレートのため `package.json` を持たず、[`toolkit-dev.config.json`](../toolkit-dev.config.json) を配置した上で並列リポジトリ `../toolkit-dev` から実行できます：
 
 ```bash
 bun run ../toolkit-dev/tools/changelog.ts --cwd .
 bun run ../toolkit-dev/tools/release.ts pre --dry-run
-bun run ../toolkit-dev/tools/context.ts --cwd .
 ```
 
 ---
