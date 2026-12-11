@@ -145,11 +145,11 @@ jobs:
           elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && { [ "${INPUT_PRERELEASE}" = "true" ] || [ "${INPUT_PRERELEASE}" = "false" ]; }; then
             IS_PRE="${INPUT_PRERELEASE}"
           else
-            IS_PRE="$(bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.7 ank-release-notes --check-prerelease "${TAG_NAME}")"
+            IS_PRE="$(bunx -p github:Ank-red/toolkit-dev#prime ank-release-notes --check-prerelease "${TAG_NAME}")"
           fi
 
           NOTES_FILE="$(mktemp)"
-          bunx -p github:Ank-red/toolkit-dev#v1.0.0-pre.7 ank-release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
+          bunx -p github:Ank-red/toolkit-dev#prime ank-release-notes --tag "${TAG_NAME}" > "${NOTES_FILE}"
           if [ ! -s "${NOTES_FILE}" ]; then
             echo "Release ${TAG_NAME}" > "${NOTES_FILE}"
           fi

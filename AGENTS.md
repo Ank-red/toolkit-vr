@@ -27,7 +27,15 @@
 - **公開 API の互換性**: 下流アプリからタグ固定で参照されるため、公開型・トレイト・`OverlayConfig` 等の破壊的変更時は事前に影響を確認する。`OverlayConfig` 等へ新規フィールドを追加する際は必ず `#[serde(default)]` を付与し、`OverlayRuntimeStatus` は既存の `Eq` derive を維持する（`f32` は別構造体 `OverlayDiagnostics` へ分離する）。
 - **ライセンス・MSRV 統一**: 本クレートは `rust-version = "1.90"`（`edition = "2024"`）および暫定デュアルライセンス `MPL-2.0 OR GPL-3.0-only`（`LICENSE`・`LICENSE-MPL-2.0`・`LICENSE-GPL-3.0`）を維持する。
 
-## 4. 検証ゲート（完了報告前に必須実行）
+## 4. ブランチ・コミット規約
+
+- **1 変更 1 ブランチ 1 PR**: `prime` ブランチへの直接コミット／直接 push を禁止し、目的別の作業ブランチ（`add/*`, `change/*`, `fix/*`, `remove/*`, `dev/*`）から `gh pr create --base prime` で Pull Request を提出する。
+- コミット接頭辞は `Add:` / `Change:` / `Fix:` / `Remove:` / `Dev:` の 5 種のみを使用し、使う人（本クレートを組み込むアプリ開発者）から見た変化で選ぶ。
+  - `Add:` / `Change:` / `Fix:` / `Remove:` の 1 行目には関数名・ファイル名・技術用語を書かず、平易な日本語で書く。
+  - 使う人から見た挙動が変わらない変更（テスト・リファクタ・ドキュメント・CI・バージョン更新）は `Dev:` とする。
+- リリースノート生成は `@ankred/toolkit-dev` の `#prime` を参照する。
+
+## 5. 検証ゲート（完了報告前に必須実行）
 
 コードを変更したら、完了報告前に以下がエラー・警告ゼロで通過することを確認する：
 
