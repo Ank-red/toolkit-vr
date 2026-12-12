@@ -9,13 +9,14 @@ Tauri や特定アプリの業務ロジックに依存せず、ビルド時に C
 
 ## 主な特徴
 
-- **腕時計チラ見ジェスチャー表示**: HMD の視線と手首パネルの法線角度・距離をヒステリシス付きで判定し、腕を顔に向けたときだけ自動で表示・タッチ有効化します（常時表示切替および操作中の角度ロック対応）。
-- **反対の手による物理タッチ操作**: 反対側コントローラ先端のパネルローカル座標 `(u, v, depth)` からホバー・押し込み・デバウンス・離脱ラッチを判定し、触覚ハプティクスを返します。VR アプリ側へのトリガー誤爆を防ぎます。
+- **腕時計チラ見ジェスチャー表示**: HMD の視線と手首パネルの法線角度・距離をヒステリシス付きで判定し、腕を顔に向けたときだけ自動で表示・操作有効化します（常時表示切替および操作中の角度ロック対応）。
+- **反対の手で指してトリガーで押す操作**: 反対側コントローラ先端から前方へ伸ばした光線がパネルに当たった位置へカーソルを表示し、トリガーを引いた瞬間にカーソル下のボタンを押下して触覚ハプティクスを返します。パネルへ近づけたり重ねたりしただけでは押下せず、トリガーを引いたままボタンへ重ねた場合も押下しません。光線の届く距離は `TouchConfig::ray_max_distance_m`（既定 0.6m）で調整できます。
+- **ちらつきを抑えた描画**: カーソルはパネルとは別の小さなオーバーレイとして重ねて表示し、パネル画像は内容が変わったときだけ SteamVR へ送ります。
 - **2 階層の競合回避システム**:
   1. **本クレート採用アプリ間**: `%LOCALAPPDATA%/toolkit-vr/peers/` を介して複数アプリを自動検知し、同じ手に競合した場合はパネル上部にアプリ切替タブ（排他タブ表示 / 肘側スタック並列表示）を自動生成します。
-  2. **外部オーバーレイ（VRCX / XSOverlay / OVR Toolkit 等）**: 手首競合検知時に `LeftInnerWrist` → `LeftForearm` へ自動退避＋描画順ブースト（`auto_evade_external` / `evade_sort_order_boost`）を適用します。タッチ操作中（ホバー圏内・押下中）はワープを抑止し、操作完了後に安全へ退避します。
+  2. **外部オーバーレイ（VRCX / XSOverlay / OVR Toolkit 等）**: 手首競合検知時に `LeftInnerWrist` → `LeftForearm` へ自動退避＋描画順ブースト（`auto_evade_external` / `evade_sort_order_boost`）を適用します。パネルを指している間はワープを抑止し、操作完了後に安全へ退避します。
 - **Noto Sans JP（WOFF2）同梱描画**: 純粋 Rust の WOFF2 デコーダ（`wuff`）＋ `fontdue` により日本語テキストを鮮明に描画します。表示領域に応じたボタン高さの動的調整や幅超過時の省略記号 `…` 付与に対応し、`default-features = false` 指定時は OS フォントへ自動フォールバックします。
-- **実機デバッグ診断モード**: `diagnostics_enabled` / `diagnostics_log_path` により、HMD・コントローラ姿勢・タッチ座標・チラ見角度・競合状態を `VrOverlayHandle::diagnostics()` やログファイル（`.log` / `.jsonl`）へ安全に出力できます。
+- **実機デバッグ診断モード**: `diagnostics_enabled` / `diagnostics_log_path` により、HMD・コントローラ姿勢・カーソル位置・トリガー状態・チラ見角度・競合状態を `VrOverlayHandle::diagnostics()` やログファイル（`.log` / `.jsonl`）へ安全に出力できます。
 - **ゼロ CMake / 動的 OpenVR ロード**: `libloading` により実行時に `openvr_api.dll` または SteamVR 本体の `vrclient_x64.dll` を動的ロードします。非 VR 環境でもパニック・クラッシュしません。
 
 ---
@@ -64,7 +65,7 @@ fn main() -> Result<(), toolkit_vr::OverlayError> {
         buttons: vec![OverlayButton {
             id: "record".to_string(),
             label: "現在地を記録".to_string(),
-            sub_label: Some("反対の手でタッチして実行".to_string()),
+            sub_label: Some("反対の手で指してトリガーで実行".to_string()),
             style: ButtonStyle::Primary,
             active: false,
             enabled: true,
@@ -74,7 +75,7 @@ fn main() -> Result<(), toolkit_vr::OverlayError> {
 
     let handle = VrOverlayManager::start(identity, panel, OverlayConfig::default(), |event| {
         if let OverlayEvent::ButtonPressed { button_id } = event {
-            println!("物理タッチ発火: {button_id}");
+            println!("ボタン押下: {button_id}");
         }
     })?;
 
@@ -98,7 +99,7 @@ fn main() -> Result<(), toolkit_vr::OverlayError> {
 - `LeftInnerWrist`: 左手首・内側（標準の腕時計スタイル）
 - `LeftForearm`: 左前腕・肘寄り（外部オーバーレイ競合時の自動退避先）
 - `LeftBackHand`: 左手・甲側（手の甲の外側に貼り付く）
-- `RightInnerWrist`: 右手首・内側（タッチ判定とオフセットを左右ミラー反転）
+- `RightInnerWrist`: 右手首・内側（操作判定とオフセットを左右ミラー反転）
 
 どのプリセットも、腕を体の前へ伸ばして手首の内側（甲側は手の甲）を顔へ向けたときに、パネルの上端が指先側・前面が顔側を向くよう配置されます。パネルの縦辺は前腕に沿い、手首の幅方向へははみ出しません。装着位置・角度は微調整オフセット（`CustomOffset`）でパネル基準に補正できます。
 

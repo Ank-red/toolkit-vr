@@ -54,7 +54,7 @@ pub const VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS: u32 = 1 << 14;
 
 /// `VROverlayFlags::VROverlayFlags_HideLaserIntersection` (`1 << 19 = 524288`)。
 ///
-/// コントローラレーザーの交点ドット表示を抑止し、物理タッチ用パネル上のレーザー干渉を防ぐ。
+/// コントローラレーザーの交点ドット表示を抑止し、手首パネル上のレーザー干渉を防ぐ。
 pub const VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION: u32 = 1 << 19;
 
 /// 外部手首オーバーレイ自動検知の既知キー表 `(key, display_name)`。
@@ -117,6 +117,49 @@ struct TrackedDevicePose {
     device_is_connected: u8,
 }
 
+/// OpenVR `VRControllerAxis_t`。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct VrControllerAxis {
+    x: f32,
+    y: f32,
+}
+
+/// OpenVR `VRControllerState_t`（旧来のコントローラ入力）。
+///
+/// OpenVR SDK は Linux / macOS でこの構造体を 4 バイト境界で詰めて定義しているため合わせる。
+#[cfg_attr(not(windows), repr(C, packed(4)))]
+#[cfg_attr(windows, repr(C))]
+#[derive(Debug, Clone, Copy, Default)]
+struct VrControllerState {
+    packet_num: u32,
+    button_pressed: u64,
+    button_touched: u64,
+    axis: [VrControllerAxis; 5],
+}
+
+/// `k_EButton_SteamVR_Trigger`（`k_EButton_Axis1`）のボタン番号。
+const BUTTON_STEAMVR_TRIGGER: u32 = 33;
+/// トリガーのアナログ値が入る `rAxis` の添字（`k_EButton_Axis1`）。
+const TRIGGER_AXIS_INDEX: usize = 1;
+
+/// コントローラ入力状態からトリガーの押し込み量 (0.0..=1.0) を求める。
+fn trigger_value_from_state(state: &VrControllerState) -> f32 {
+    let axis = state.axis;
+    let analog = axis[TRIGGER_AXIS_INDEX].x;
+    let analog = if analog.is_finite() {
+        analog.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pressed = state.button_pressed;
+    if pressed & (1_u64 << BUTTON_STEAMVR_TRIGGER) != 0 {
+        1.0
+    } else {
+        analog
+    }
+}
+
 // --- OpenVR 関数ポインタ型 ---
 
 type VrInitInternalFn = unsafe extern "C" fn(pe_error: *mut i32, e_type: i32) -> u32;
@@ -146,6 +189,12 @@ type GetDeviceToAbsoluteTrackingPoseFn = unsafe extern "system" fn(
 );
 type GetTrackedDeviceIndexForControllerRoleFn =
     unsafe extern "system" fn(un_device_type: i32) -> u32;
+/// C++ の `bool` 戻り値は 1 バイトとして受け取り、Rust 側で `!= 0` 判定する。
+type GetControllerStateFn = unsafe extern "system" fn(
+    un_controller_device_index: u32,
+    p_controller_state: *mut VrControllerState,
+    un_controller_state_size: u32,
+) -> u8;
 type TriggerHapticPulseFn = unsafe extern "system" fn(
     un_controller_device_index: u32,
     un_axis_id: u32,
@@ -202,6 +251,7 @@ struct SystemSlots {
     version: &'static str,
     get_device_to_absolute_tracking_pose: usize,
     get_tracked_device_index_for_controller_role: usize,
+    get_controller_state: usize,
     trigger_haptic_pulse: usize,
 }
 
@@ -228,11 +278,13 @@ struct OverlaySlots {
 /// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
 /// - 12: `GetDeviceToAbsoluteTrackingPose`
 /// - 18: `GetTrackedDeviceIndexForControllerRole`
+/// - 37: `GetControllerState`
 /// - 39: `TriggerHapticPulse`
 const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_026",
     get_device_to_absolute_tracking_pose: 12,
     get_tracked_device_index_for_controller_role: 18,
+    get_controller_state: 37,
     trigger_haptic_pulse: 39,
 };
 
@@ -241,11 +293,13 @@ const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
 /// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
 /// - 11: `GetDeviceToAbsoluteTrackingPose`
 /// - 17: `GetTrackedDeviceIndexForControllerRole`
+/// - 33: `GetControllerState`
 /// - 35: `TriggerHapticPulse`
 const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_022",
     get_device_to_absolute_tracking_pose: 11,
     get_tracked_device_index_for_controller_role: 17,
+    get_controller_state: 33,
     trigger_haptic_pulse: 35,
 };
 
@@ -318,6 +372,7 @@ const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
 struct SystemApi {
     get_poses: GetDeviceToAbsoluteTrackingPoseFn,
     get_controller_index: GetTrackedDeviceIndexForControllerRoleFn,
+    get_controller_state: GetControllerStateFn,
     trigger_haptic: TriggerHapticPulseFn,
 }
 
@@ -385,6 +440,8 @@ struct OpenVrSession {
     system: SystemApi,
     overlay: OverlayApi,
     overlay_handle: u64,
+    cursor_handle: u64,
+    cursor_shown: bool,
     // 重要: 最後に宣言することで `Drop::drop` による終了処理と `transport`（DLL 解放）が
     // 完了した後に排他フラグを解放する。
     _active_guard: SessionActiveGuard,
@@ -395,6 +452,11 @@ unsafe impl Send for OpenVrSession {}
 
 impl Drop for OpenVrSession {
     fn drop(&mut self) {
+        if self.cursor_handle != INVALID_OVERLAY_HANDLE {
+            // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
+            let _ = unsafe { (self.overlay.destroy_overlay)(self.cursor_handle) };
+            self.cursor_handle = INVALID_OVERLAY_HANDLE;
+        }
         if self.overlay_handle != INVALID_OVERLAY_HANDLE {
             // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
             let _ = unsafe { (self.overlay.destroy_overlay)(self.overlay_handle) };
@@ -478,7 +540,7 @@ impl OverlayBackend for OpenVrBackend {
         }
         sess.overlay_handle = handle;
 
-        // 物理タッチ専用オーバーレイとして OVR Toolkit / XSOverlay のレーザーフォーカスと
+        // 自前の光線判定で操作するオーバーレイとして OVR Toolkit / XSOverlay のレーザーフォーカスと
         // 干渉しないよう入力方式を None とし、明示的な UV 範囲 (0..1, 0..1) を初期設定する。
         let bounds = VrTextureBounds {
             u_min: 0.0,
@@ -525,6 +587,8 @@ impl OverlayBackend for OpenVrBackend {
         let left_pose = left_controller_index.and_then(|i| extract_valid_pose(&poses, i as usize));
         let right_pose =
             right_controller_index.and_then(|i| extract_valid_pose(&poses, i as usize));
+        let left_trigger = left_controller_index.map_or(0.0, |i| read_trigger_value(sess, i));
+        let right_trigger = right_controller_index.map_or(0.0, |i| read_trigger_value(sess, i));
 
         Ok(TrackingSnapshot {
             hmd,
@@ -532,6 +596,8 @@ impl OverlayBackend for OpenVrBackend {
             right_controller_index,
             left_pose,
             right_pose,
+            left_trigger,
+            right_trigger,
         })
     }
 
@@ -701,6 +767,103 @@ impl OverlayBackend for OpenVrBackend {
         }
     }
 
+    fn ensure_cursor_overlay(&mut self, key: &str, name: &str) -> Result<bool, OverlayError> {
+        let Some(sess) = self.session.as_mut() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        if sess.cursor_handle != INVALID_OVERLAY_HANDLE {
+            return Ok(true);
+        }
+        let key_c = to_cstring(key)?;
+        let name_c = to_cstring(name)?;
+        let mut handle = INVALID_OVERLAY_HANDLE;
+        // SAFETY: NUL 終端文字列と有効な出力ポインタを渡す。
+        let code =
+            unsafe { (sess.overlay.create_overlay)(key_c.as_ptr(), name_c.as_ptr(), &mut handle) };
+        if code != 0 {
+            return Err(OverlayError::OpenVrOverlay {
+                op: "CreateOverlay",
+                code,
+            });
+        }
+        sess.cursor_handle = handle;
+        sess.cursor_shown = false;
+        // SAFETY: 作成したばかりの有効なハンドルに対し入力方式を設定する。
+        let input_code =
+            unsafe { (sess.overlay.set_input_method)(handle, VR_OVERLAY_INPUT_METHOD_NONE) };
+        check_overlay_err("SetOverlayInputMethod", input_code)?;
+        apply_default_overlay_flags_with(sess.overlay.set_flag, handle);
+        Ok(true)
+    }
+
+    fn set_cursor_appearance(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        width_m: f32,
+        sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_ref() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        let handle = sess.cursor_handle;
+        if handle == INVALID_OVERLAY_HANDLE {
+            return Ok(());
+        }
+        let expected_len = (width as usize) * (height as usize) * 4;
+        if rgba.len() != expected_len {
+            return Err(OverlayError::Render(
+                "RGBA バッファ長が寸法と一致しません".into(),
+            ));
+        }
+        // SAFETY: 有効なオーバーレイハンドルと幅を渡す。
+        let width_code = unsafe { (sess.overlay.set_width)(handle, width_m) };
+        check_overlay_err("SetOverlayWidthInMeters", width_code)?;
+        // SAFETY: 有効なオーバーレイハンドルと優先度を渡す。
+        let sort_code = unsafe { (sess.overlay.set_sort_order)(handle, sort_order) };
+        check_overlay_err("SetOverlaySortOrder", sort_code)?;
+        // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
+        let code = unsafe {
+            (sess.overlay.set_raw)(handle, rgba.as_ptr().cast::<c_void>(), width, height, 4)
+        };
+        check_overlay_err("SetOverlayRaw", code)
+    }
+
+    fn set_cursor_pose(
+        &mut self,
+        device_index: u32,
+        transform: Option<&Mat34>,
+    ) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_mut() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        let handle = sess.cursor_handle;
+        if handle == INVALID_OVERLAY_HANDLE {
+            return Ok(());
+        }
+        let Some(transform) = transform else {
+            if sess.cursor_shown {
+                // SAFETY: 有効なオーバーレイハンドルを非表示にする。
+                let code = unsafe { (sess.overlay.hide)(handle) };
+                check_overlay_err("HideOverlay", code)?;
+                sess.cursor_shown = false;
+            }
+            return Ok(());
+        };
+        let mat = HmdMatrix34 { m: transform.m };
+        // SAFETY: 有効なオーバーレイハンドルと `HmdMatrix34` 参照を渡す。
+        let code = unsafe { (sess.overlay.set_transform_relative)(handle, device_index, &mat) };
+        check_overlay_err("SetOverlayTransformTrackedDeviceRelative", code)?;
+        if !sess.cursor_shown {
+            // SAFETY: 有効なオーバーレイハンドルを表示する。
+            let show_code = unsafe { (sess.overlay.show)(handle) };
+            check_overlay_err("ShowOverlay", show_code)?;
+            sess.cursor_shown = true;
+        }
+        Ok(())
+    }
+
     fn detect_external_overlays(&mut self, extra_keys: &[String]) -> Vec<String> {
         let Some(sess) = self.session.as_ref() else {
             return Vec::new();
@@ -725,6 +888,18 @@ impl OverlayBackend for OpenVrBackend {
         }
         detected
     }
+}
+
+/// 指定コントローラのトリガー押し込み量を読む。取得できない場合は `0.0` を返す。
+fn read_trigger_value(sess: &OpenVrSession, device_index: u32) -> f32 {
+    let mut state = VrControllerState::default();
+    let size = u32::try_from(std::mem::size_of::<VrControllerState>()).unwrap_or(u32::MAX);
+    // SAFETY: 有効なデバイス番号・構造体ポインタ・構造体サイズを渡す。
+    let ok = unsafe { (sess.system.get_controller_state)(device_index, &mut state, size) };
+    if ok == 0 {
+        return 0.0;
+    }
+    trigger_value_from_state(&state)
 }
 
 fn apply_default_overlay_flags(sess: &OpenVrSession) {
@@ -1004,6 +1179,8 @@ fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayEr
                     system: parts.system,
                     overlay: parts.overlay,
                     overlay_handle: INVALID_OVERLAY_HANDLE,
+                    cursor_handle: INVALID_OVERLAY_HANDLE,
+                    cursor_shown: false,
                     _active_guard: active_guard,
                 });
             }
@@ -1218,11 +1395,14 @@ where
                             table,
                             slots.get_tracked_device_index_for_controller_role,
                         )?;
+                    let get_controller_state =
+                        load_fn_slot::<GetControllerStateFn>(table, slots.get_controller_state)?;
                     let trigger_haptic =
                         load_fn_slot::<TriggerHapticPulseFn>(table, slots.trigger_haptic_pulse)?;
                     SystemApi {
                         get_poses,
                         get_controller_index,
+                        get_controller_state,
                         trigger_haptic,
                     }
                 };
@@ -1739,6 +1919,27 @@ mod tests {
         assert_eq!(std::mem::size_of::<HmdVector3>(), 12);
         assert_eq!(std::mem::size_of::<VrTextureBounds>(), 16);
         assert_eq!(std::mem::size_of::<TrackedDevicePose>(), 80);
+    }
+
+    #[test]
+    fn controller_state_matches_openvr_layout_and_reads_trigger() {
+        // OpenVR SDK: Windows は自然境界（64 バイト）、Linux / macOS は 4 バイト詰め（60 バイト）
+        let expected = if cfg!(windows) { 64 } else { 60 };
+        assert_eq!(std::mem::size_of::<VrControllerState>(), expected);
+
+        // GetControllerState は IVRSystem の TriggerHapticPulse の 2 つ手前
+        for slots in [SYSTEM_SLOTS_026, SYSTEM_SLOTS_022] {
+            assert_eq!(slots.get_controller_state + 2, slots.trigger_haptic_pulse);
+        }
+
+        let mut state = VrControllerState::default();
+        assert_eq!(trigger_value_from_state(&state), 0.0);
+        state.axis[TRIGGER_AXIS_INDEX].x = 0.6;
+        assert!((trigger_value_from_state(&state) - 0.6).abs() < 1e-6);
+        state.axis[TRIGGER_AXIS_INDEX].x = f32::NAN;
+        assert_eq!(trigger_value_from_state(&state), 0.0);
+        state.button_pressed = 1_u64 << BUTTON_STEAMVR_TRIGGER;
+        assert_eq!(trigger_value_from_state(&state), 1.0);
     }
 
     #[test]

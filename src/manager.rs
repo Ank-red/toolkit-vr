@@ -1,6 +1,6 @@
 //! バックグラウンドワーカースレッドで動作する VR オーバーレイマネージャ。
 //!
-//! 60Hz トラッキング更新、腕時計チラ見判定、物理タッチ判定、ハプティクス通知、
+//! 60Hz トラッキング更新、腕時計チラ見判定、指してトリガーで押す操作の判定、ハプティクス通知、
 //! 複数アプリ間の競合調停、および SteamVR 自動再接続を一貫管理する。
 
 use std::fs::{self, File, OpenOptions};
@@ -19,17 +19,17 @@ use crate::backend::{
 use crate::coordinator::{CoordinationSnapshot, PeerCoordinator, now_unix_ms};
 use crate::error::OverlayError;
 use crate::gesture::{
-    TouchTarget, TouchTracker, TouchUpdate, WatchGestureMetrics, WatchVisibilityTracker,
-    compute_watch_gesture_metrics, is_point_in_interaction_zone,
+    TouchTarget, TouchTracker, TouchUpdate, TriggerState, WatchGestureMetrics,
+    WatchVisibilityTracker, compute_watch_gesture_metrics, is_hit_in_interaction_zone,
 };
-use crate::math::{Mat34, PanelLocalPoint, Vec3, compute_mount_matrix, world_point_to_panel_local};
+use crate::math::{Mat34, PanelRayHit, Vec3, compute_mount_matrix, world_ray_to_panel_hit};
 use crate::renderer::{
-    PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderContext, RenderedPanel, TARGET_MODE_TOGGLE,
-    TARGET_MOUNT_CYCLE, TARGET_PEER_PREFIX,
+    CURSOR_SPRITE_SIZE, PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderContext, RenderedPanel,
+    TARGET_MODE_TOGGLE, TARGET_MOUNT_CYCLE, TARGET_PEER_PREFIX,
 };
 use crate::types::{
     AppIdentity, CoexistenceMode, HandSide, MountPreset, OverlayConfig, OverlayDiagnostics,
-    OverlayEvent, OverlayRuntimeStatus, PanelSpec, PoseDiagnostics,
+    OverlayEvent, OverlayRuntimeStatus, PanelSpec, PeerInfo, PoseDiagnostics, TouchConfig,
 };
 
 /// SteamVR 接続時のフレーム更新間隔（約 60Hz）。
@@ -42,8 +42,10 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const CONFLICT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
 /// プレビュー PNG 応答待ちタイムアウト。
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
-/// ホバーカーソルのみ移動時のテクスチャ転送スロットル間隔（最大 20Hz）。
+/// カーソルをパネル画像へ合成する場合の、カーソル移動のみによる画像転送の間隔（最大 20Hz）。
 const CURSOR_UPLOAD_INTERVAL: Duration = Duration::from_millis(50);
+/// カーソル専用オーバーレイをパネル面から浮かせる距離 [m]（パネルより手前に描くため）。
+const CURSOR_LIFT_M: f32 = 0.002;
 /// 診断要約更新および診断ログ出力のスロットル間隔（約 5Hz）。
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(200);
 /// 診断ログファイルの単一ファイル上限サイズ（10MB）。
@@ -243,6 +245,7 @@ impl VrOverlayManager {
                     coordinator,
                     visibility: WatchVisibilityTracker::new(),
                     touch: TouchTracker::new(),
+                    trigger: TriggerState::new(),
                     on_event,
                     shared_status: worker_status,
                     shared_diagnostics: worker_diagnostics,
@@ -253,6 +256,9 @@ impl VrOverlayManager {
                     urgent_upload: true,
                     overlay_props_dirty: true,
                     last_applied_sort_order: None,
+                    cursor_overlay_ready: false,
+                    cursor_appearance_sent: None,
+                    last_mount_rel_sent: None,
                     last_effective_mount_preset: initial_mount_preset,
                     last_auto_evaded: false,
                     last_interaction_locked: false,
@@ -318,6 +324,7 @@ struct OverlayWorker<B, F> {
     coordinator: PeerCoordinator,
     visibility: WatchVisibilityTracker,
     touch: TouchTracker,
+    trigger: TriggerState,
     on_event: F,
     shared_status: Arc<RwLock<OverlayRuntimeStatus>>,
     shared_diagnostics: Arc<RwLock<Option<OverlayDiagnostics>>>,
@@ -328,6 +335,9 @@ struct OverlayWorker<B, F> {
     urgent_upload: bool,
     overlay_props_dirty: bool,
     last_applied_sort_order: Option<u32>,
+    cursor_overlay_ready: bool,
+    cursor_appearance_sent: Option<(bool, u32, u32)>,
+    last_mount_rel_sent: Option<(u32, Mat34)>,
     last_effective_mount_preset: MountPreset,
     last_auto_evaded: bool,
     last_interaction_locked: bool,
@@ -484,7 +494,7 @@ where
         let desired_auto_evaded = self.config.auto_evade_external
             && has_conflicts
             && self.config.mount_preset == MountPreset::LeftInnerWrist;
-        // タッチ操作ロック中（ホバー圏内または押下中）は、外部競合検知状態の変化による
+        // 操作ロック中（反対手でパネルを指している間）は、外部競合検知状態の変化による
         // 自動退避／自動復帰の装着プリセットワープを抑止し直前の退避状態を維持する。
         let auto_evaded = if interaction_locked
             && self.config.auto_evade_external
@@ -550,6 +560,15 @@ where
                                 self.last_applied_sort_order = None;
                                 self.last_visible_sent = None;
                                 self.last_conflict_probe = None;
+                                self.last_mount_rel_sent = None;
+                                self.cursor_appearance_sent = None;
+                                // カーソル専用オーバーレイを作れない場合はパネル画像へ合成して表示する
+                                let cursor_key = format!("{key}.cursor");
+                                let cursor_name = format!("{} cursor", self.identity.display_name);
+                                self.cursor_overlay_ready = self
+                                    .backend
+                                    .ensure_cursor_overlay(&cursor_key, &cursor_name)
+                                    .unwrap_or(false);
                             }
                             Err(e) => {
                                 self.last_error = Some(e.to_string());
@@ -570,7 +589,9 @@ where
                 let peer_snap = self
                     .coordinator
                     .sync(self.config.mount_preset, now_unix_ms());
-                if peer_snap.peers != prev_peers || peer_snap.active_app_id != prev_active {
+                if peers_differ_visibly(&peer_snap.peers, &prev_peers)
+                    || peer_snap.active_app_id != prev_active
+                {
                     self.panel_dirty = true;
                 }
                 self.last_peer_snapshot = peer_snap;
@@ -586,9 +607,10 @@ where
                         effective_sort_order,
                         tracking: None,
                         panel_world: None,
-                        touch_local_pt: None,
+                        touch_hit: None,
                         watch_metrics: None,
                         interaction_locked: false,
+                        trigger_pressed: false,
                         cursor_pressing: false,
                     },
                 ) && self.last_error.is_none()
@@ -620,9 +642,10 @@ where
                         effective_sort_order: self.config.sort_order,
                         tracking: None,
                         panel_world: None,
-                        touch_local_pt: None,
+                        touch_hit: None,
                         watch_metrics: None,
                         interaction_locked: false,
+                        trigger_pressed: false,
                         cursor_pressing: false,
                     },
                 );
@@ -651,7 +674,7 @@ where
         let safe_touch = self.config.touch.sanitized();
         let panel_height_m = safe_width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
 
-        // 4. タッチ操作ロック中（ホバー圏内または押下中）かを直前プリセット基準で先行判定し、
+        // 4. 操作ロック中（反対手でパネルを指している）かを直前プリセット基準で先行判定し、
         //    操作中の自動退避／自動復帰によるパネルワープを抑止する。
         let precheck_interaction_locked = if self.visibility.is_visible() {
             let prev_preset = self.last_effective_mount_preset;
@@ -674,16 +697,14 @@ where
                     panel_height_m,
                 );
                 let prev_panel_world = m_pose.mul_mat(&prev_rel);
-                let tip_cfg = safe_touch.fingertip_offset_m;
-                let tip_world =
-                    t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
-                let pt = world_point_to_panel_local(
+                pointer_hit(
+                    &t_pose,
                     &prev_panel_world,
-                    tip_world,
+                    &safe_touch,
                     safe_width_m,
                     panel_height_m,
-                );
-                is_point_in_interaction_zone(pt, &safe_touch)
+                )
+                .is_some_and(|hit| is_hit_in_interaction_zone(hit, &safe_touch))
             } else {
                 false
             }
@@ -705,7 +726,9 @@ where
         let prev_peers = self.last_peer_snapshot.peers.clone();
         let prev_active = self.last_peer_snapshot.active_app_id.clone();
         let peer_snap = self.coordinator.sync(effective_mount_preset, now_unix_ms());
-        if peer_snap.peers != prev_peers || peer_snap.active_app_id != prev_active {
+        if peers_differ_visibly(&peer_snap.peers, &prev_peers)
+            || peer_snap.active_app_id != prev_active
+        {
             self.panel_dirty = true;
         }
         self.last_peer_snapshot = peer_snap;
@@ -764,6 +787,16 @@ where
             ),
         };
         let valid_hmd = tracking.hmd.filter(Mat34::is_finite);
+        let touch_trigger_value = match mount_hand {
+            HandSide::Left => tracking.right_trigger,
+            HandSide::Right => tracking.left_trigger,
+        };
+        let trigger_pressed = if touch_pose.is_some() {
+            self.trigger.update(touch_trigger_value)
+        } else {
+            self.trigger.reset();
+            false
+        };
 
         let stack_idx = match self.config.coexistence_mode {
             CoexistenceMode::ExclusiveTab => 0,
@@ -779,38 +812,40 @@ where
         let mut visible_now = false;
         let mut touch_update = TouchUpdate::default();
         let mut diag_panel_world: Option<Mat34> = None;
-        let mut diag_touch_local: Option<PanelLocalPoint> = None;
+        let mut diag_touch_hit: Option<PanelRayHit> = None;
         let mut diag_watch_metrics: Option<WatchGestureMetrics> = None;
         let mut diag_interaction_locked = false;
 
         if let (Some(m_idx), Some(m_pose)) = (mount_idx, mount_pose) {
-            if let Err(e) = self
-                .backend
-                .set_overlay_transform_relative(m_idx, &mount_rel)
-                && frame_error.is_none()
-            {
-                frame_error = Some(e.to_string());
+            // 装着位置が変わったとき（および再接続直後）だけ相対姿勢を送り直す
+            if self.last_mount_rel_sent != Some((m_idx, mount_rel)) {
+                match self
+                    .backend
+                    .set_overlay_transform_relative(m_idx, &mount_rel)
+                {
+                    Ok(()) => self.last_mount_rel_sent = Some((m_idx, mount_rel)),
+                    Err(e) => {
+                        if frame_error.is_none() {
+                            frame_error = Some(e.to_string());
+                        }
+                    }
+                }
             }
             let panel_world = m_pose.mul_mat(&mount_rel);
             let valid_panel_world = panel_world.is_finite().then_some(panel_world);
             diag_panel_world = valid_panel_world;
 
-            // 反対手コントローラの仮想指先位置を先に算出し、
-            // ホバー圏内または押下中の間はチラ見角度ブレによる非表示を一時ロックする。
-            let touch_local_pt = valid_panel_world.and_then(|pw| {
+            // 反対手コントローラの光線がパネルに当たる位置を先に算出し、
+            // パネルを指している間はチラ見角度ブレによる非表示を一時ロックする。
+            let touch_hit = valid_panel_world.and_then(|pw| {
                 touch_pose.and_then(|t_pose| {
-                    let tip_cfg = safe_touch.fingertip_offset_m;
-                    let tip_world =
-                        t_pose.transform_point(Vec3::new(tip_cfg[0], tip_cfg[1], tip_cfg[2]));
-                    let pt =
-                        world_point_to_panel_local(&pw, tip_world, safe_width_m, panel_height_m);
-                    pt.is_finite().then_some(pt)
+                    pointer_hit(&t_pose, &pw, &safe_touch, safe_width_m, panel_height_m)
                 })
             });
-            diag_touch_local = touch_local_pt;
+            diag_touch_hit = touch_hit;
 
             let interaction_locked = self.visibility.is_visible()
-                && touch_local_pt.is_some_and(|pt| is_point_in_interaction_zone(pt, &safe_touch));
+                && touch_hit.is_some_and(|hit| is_hit_in_interaction_zone(hit, &safe_touch));
             diag_interaction_locked = interaction_locked;
 
             if let (Some(hmd), Some(pw)) = (valid_hmd.as_ref(), valid_panel_world.as_ref()) {
@@ -841,25 +876,30 @@ where
 
             visible_now = watch_ok && peer_ok;
 
-            if visible_now && let Some(local_pt) = touch_local_pt {
-                touch_update =
-                    self.touch
-                        .update(Some(local_pt), &self.last_targets, &safe_touch, true, now);
-            } else {
-                touch_update = self
-                    .touch
-                    .update(None, &self.last_targets, &safe_touch, false, now);
-            }
+            touch_update = self.touch.update(
+                touch_hit,
+                trigger_pressed,
+                &self.last_targets,
+                &safe_touch,
+                visible_now,
+                now,
+            );
         } else {
             // 装着側コントローラがロストした場合はヒステリシス状態をリセットし、
             // 再検出時の誤判定を防ぐ。
             self.visibility.reset();
-            self.touch
-                .update(None, &self.last_targets, &safe_touch, false, now);
+            self.touch.update(
+                None,
+                trigger_pressed,
+                &self.last_targets,
+                &safe_touch,
+                false,
+                now,
+            );
         }
         self.last_interaction_locked = diag_interaction_locked;
 
-        // 7. 物理タッチ発火時のハプティクス & イベント配送
+        // 7. ボタン押下時のハプティクス & イベント配送
         if let Some(triggered_id) = touch_update.triggered_id.as_deref() {
             if let Some(t_idx) = touch_idx {
                 self.backend
@@ -884,14 +924,20 @@ where
             self.panel_dirty = true;
             self.urgent_upload = true;
         }
+        // カーソル専用オーバーレイがある場合、カーソルの移動ではパネル画像を送り直さない
+        let cursor_in_panel = !self.cursor_overlay_ready;
         if press_changed || cursor_presence_changed {
             self.last_cursor_pressing = touch_update.cursor_pressing;
             self.last_cursor_uv = touch_update.cursor_uv;
-            self.cursor_dirty = true;
-            self.urgent_upload = true;
+            if cursor_in_panel {
+                self.cursor_dirty = true;
+                self.urgent_upload = true;
+            }
         } else if cursor_changed {
             self.last_cursor_uv = touch_update.cursor_uv;
-            self.cursor_dirty = true;
+            if cursor_in_panel {
+                self.cursor_dirty = true;
+            }
         }
 
         if self.panel_dirty || self.cached_base_panel.is_none() {
@@ -910,7 +956,8 @@ where
             && (self.urgent_upload || throttle_elapsed)
             && let Some(base) = self.cached_base_panel.as_ref()
         {
-            let upload = if let Some((u, v)) = self.last_cursor_uv {
+            let composed_cursor = self.last_cursor_uv.filter(|_| cursor_in_panel);
+            let upload = if let Some((u, v)) = composed_cursor {
                 let composed = self.renderer.compose_with_cursor(
                     base,
                     Some((u, v)),
@@ -937,7 +984,25 @@ where
             }
         }
 
-        // 8. 可視フラグが変わった場合のみ ShowOverlay / HideOverlay を発行
+        // 8. カーソル専用オーバーレイの見た目・位置・表示状態の反映
+        if self.cursor_overlay_ready {
+            let cursor_uv = touch_update.cursor_uv.filter(|_| visible_now);
+            let cursor_device = mount_idx.filter(|_| mount_pose.is_some());
+            if let Err(e) = self.sync_cursor_overlay(
+                cursor_uv,
+                touch_update.cursor_pressing,
+                cursor_device,
+                &mount_rel,
+                safe_width_m,
+                panel_height_m,
+                final_sort_order,
+            ) && frame_error.is_none()
+            {
+                frame_error = Some(e.to_string());
+            }
+        }
+
+        // 9. 可視フラグが変わった場合のみ ShowOverlay / HideOverlay を発行
         if self.last_visible_sent != Some(visible_now) {
             if let Err(e) = self.backend.set_overlay_visible(visible_now) {
                 if frame_error.is_none() {
@@ -948,7 +1013,7 @@ where
             }
         }
 
-        // 9. 実機デバッグ診断モードの更新とログ出力
+        // 10. 実機デバッグ診断モードの更新とログ出力
         if let Some(diag_err) = self.update_diagnostics(
             now,
             DiagnosticsFrameInput {
@@ -958,9 +1023,10 @@ where
                 effective_sort_order: final_sort_order,
                 tracking: Some(&tracking),
                 panel_world: diag_panel_world,
-                touch_local_pt: diag_touch_local,
+                touch_hit: diag_touch_hit,
                 watch_metrics: diag_watch_metrics,
                 interaction_locked: diag_interaction_locked,
+                trigger_pressed,
                 cursor_pressing: touch_update.cursor_pressing,
             },
         ) && frame_error.is_none()
@@ -970,6 +1036,43 @@ where
 
         self.last_error = frame_error;
         self.sync_status_snapshot(visible_now, final_effective_preset, final_auto_evaded);
+    }
+
+    /// カーソル専用オーバーレイの見た目（押下中の色・描画順・大きさ）と位置を反映する。
+    ///
+    /// 見た目は変化したときだけ送り、位置はパネル上にカーソルがある間フレームごとに送る。
+    #[allow(clippy::too_many_arguments)]
+    fn sync_cursor_overlay(
+        &mut self,
+        cursor_uv: Option<(f32, f32)>,
+        pressing: bool,
+        device_index: Option<u32>,
+        mount_rel: &Mat34,
+        panel_width_m: f32,
+        panel_height_m: f32,
+        panel_sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        let (Some((u, v)), Some(idx)) = (cursor_uv, device_index) else {
+            return self.backend.set_cursor_pose(0, None);
+        };
+        let cursor_width_m = panel_width_m * (CURSOR_SPRITE_SIZE as f32 / PANEL_WIDTH as f32);
+        let cursor_sort_order = panel_sort_order.saturating_add(1);
+        let appearance = (pressing, cursor_sort_order, cursor_width_m.to_bits());
+        if self.cursor_appearance_sent != Some(appearance) {
+            let sprite = self.renderer.render_cursor_sprite(pressing);
+            self.backend.set_cursor_appearance(
+                CURSOR_SPRITE_SIZE,
+                CURSOR_SPRITE_SIZE,
+                &sprite,
+                cursor_width_m,
+                cursor_sort_order,
+            )?;
+            self.cursor_appearance_sent = Some(appearance);
+        }
+        let x = (u.clamp(0.0, 1.0) - 0.5) * panel_width_m;
+        let y = (0.5 - v.clamp(0.0, 1.0)) * panel_height_m;
+        let cursor_rel = mount_rel.mul_mat(&Mat34::from_translation(x, y, CURSOR_LIFT_M));
+        self.backend.set_cursor_pose(idx, Some(&cursor_rel))
     }
 
     fn handle_touch_trigger(&mut self, target_id: &str) {
@@ -1090,9 +1193,10 @@ where
                 .panel_world
                 .filter(Mat34::is_finite)
                 .map(|m| PoseDiagnostics::from_matrix(m.m)),
-            touch_local_u: input.touch_local_pt.map(|pt| pt.u),
-            touch_local_v: input.touch_local_pt.map(|pt| pt.v),
-            touch_depth_m: input.touch_local_pt.map(|pt| pt.depth_m),
+            touch_local_u: input.touch_hit.map(|hit| hit.u),
+            touch_local_v: input.touch_hit.map(|hit| hit.v),
+            pointer_distance_m: input.touch_hit.map(|hit| hit.distance_m),
+            trigger_pressed: input.trigger_pressed,
             interaction_locked: input.interaction_locked,
             cursor_pressing: input.cursor_pressing,
             hovered_button_id: self.last_hovered_id.clone(),
@@ -1173,10 +1277,38 @@ struct DiagnosticsFrameInput<'a> {
     effective_sort_order: u32,
     tracking: Option<&'a crate::backend::TrackingSnapshot>,
     panel_world: Option<Mat34>,
-    touch_local_pt: Option<PanelLocalPoint>,
+    touch_hit: Option<PanelRayHit>,
     watch_metrics: Option<WatchGestureMetrics>,
     interaction_locked: bool,
+    trigger_pressed: bool,
     cursor_pressing: bool,
+}
+
+/// 反対手コントローラ先端から前方へ伸ばした光線がパネルに当たる位置を求める。
+fn pointer_hit(
+    touch_pose: &Mat34,
+    panel_world: &Mat34,
+    touch: &TouchConfig,
+    panel_width_m: f32,
+    panel_height_m: f32,
+) -> Option<PanelRayHit> {
+    let o = touch.pointer_offset_m;
+    let origin = touch_pose.transform_point(Vec3::new(o[0], o[1], o[2]));
+    let dir = touch_pose.forward_neg_z();
+    world_ray_to_panel_hit(panel_world, origin, dir, panel_width_m, panel_height_m)
+}
+
+/// パネルの見た目に関わるピア情報（生存確認の時刻以外）が変わったかどうかを返す。
+fn peers_differ_visibly(a: &[PeerInfo], b: &[PeerInfo]) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(x, y)| {
+            x.app_id != y.app_id
+                || x.display_name != y.display_name
+                || x.short_label != y.short_label
+                || x.accent_hex != y.accent_hex
+                || x.hand != y.hand
+                || x.mount_preset != y.mount_preset
+        })
 }
 
 fn append_diagnostics_log(raw_path: &str, diag: &OverlayDiagnostics) -> Result<(), OverlayError> {
@@ -1414,9 +1546,9 @@ mod tests {
             ..OverlayConfig::default()
         };
         config.watch_gesture.enabled = false;
-        config.touch.fingertip_offset_m = [0.0, 0.0, 0.0];
+        config.touch.pointer_offset_m = [0.0, 0.0, 0.0];
 
-        // 左コントローラ基準のパネル中央を算出し、右手コントローラをその 5mm 手前に配置
+        // 左コントローラ基準のパネルを算出し、右手コントローラを 10cm 手前からボタンへ向ける
         let left_pose = Mat34::from_translation(0.0, 1.2, -0.4);
         let panel_h = config.width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
         let mount_rel = compute_mount_matrix(
@@ -1427,7 +1559,7 @@ mod tests {
         );
         let panel_world = left_pose.mul_mat(&mount_rel);
 
-        // 単一ボタンの中央（u=0.5, v≈0.34）付近を指で押す
+        // 単一ボタンの中央（u=0.5, v≈0.34）付近を指してトリガーを引く
         let renderer = PanelRenderer::new();
         let preview = renderer.render(&RenderContext {
             spec: &spec,
@@ -1449,18 +1581,16 @@ mod tests {
         let mid_v = (btn_target.v_min + btn_target.v_max) * 0.5;
         let local_x = (mid_u - 0.5) * config.width_m;
         let local_y = (0.5 - mid_v) * panel_h;
-        let touch_world = panel_world.transform_point(Vec3::new(local_x, local_y, 0.005));
+        let pointer_pose = panel_world.mul_mat(&Mat34::from_translation(local_x, local_y, 0.10));
 
         let tracking = TrackingSnapshot {
             hmd: Some(Mat34::from_translation(0.0, 1.5, 0.0)),
             left_controller_index: Some(1),
             right_controller_index: Some(2),
             left_pose: Some(left_pose),
-            right_pose: Some(Mat34::from_translation(
-                touch_world.x,
-                touch_world.y,
-                touch_world.z,
-            )),
+            right_pose: Some(pointer_pose),
+            right_trigger: 1.0,
+            ..TrackingSnapshot::default()
         };
         let backend = NullBackend::with_tracking(tracking);
 
@@ -1483,7 +1613,7 @@ mod tests {
                 break;
             }
         }
-        assert!(pressed, "expected record_point physical touch trigger");
+        assert!(pressed, "expected record_point trigger press");
 
         let png = handle.render_preview_png().expect("preview png");
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -1503,6 +1633,10 @@ mod tests {
         applied_sort_orders: Vec<u32>,
         applied_flags: Vec<(i32, bool)>,
         last_transform: Option<Mat34>,
+        transform_calls: u32,
+        haptic_calls: u32,
+        cursor_appearance_calls: u32,
+        cursor_visible: bool,
     }
 
     impl MockBackend {
@@ -1517,6 +1651,10 @@ mod tests {
                 applied_sort_orders: Vec::new(),
                 applied_flags: Vec::new(),
                 last_transform: None,
+                transform_calls: 0,
+                haptic_calls: 0,
+                cursor_appearance_calls: 0,
+                cursor_visible: false,
             }
         }
     }
@@ -1553,6 +1691,7 @@ mod tests {
             transform: &Mat34,
         ) -> Result<(), OverlayError> {
             self.last_transform = Some(*transform);
+            self.transform_calls += 1;
             Ok(())
         }
 
@@ -1596,7 +1735,30 @@ mod tests {
             Ok(())
         }
 
-        fn trigger_haptic_pulse(&mut self, _device_index: u32, _duration_us: u16) {}
+        fn trigger_haptic_pulse(&mut self, _device_index: u32, _duration_us: u16) {
+            self.haptic_calls += 1;
+        }
+
+        fn set_cursor_appearance(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _rgba: &[u8],
+            _width_m: f32,
+            _sort_order: u32,
+        ) -> Result<(), OverlayError> {
+            self.cursor_appearance_calls += 1;
+            Ok(())
+        }
+
+        fn set_cursor_pose(
+            &mut self,
+            _device_index: u32,
+            transform: Option<&Mat34>,
+        ) -> Result<(), OverlayError> {
+            self.cursor_visible = transform.is_some();
+            Ok(())
+        }
 
         fn detect_external_overlays(&mut self, _extra_keys: &[String]) -> Vec<String> {
             self.external_conflicts.clone()
@@ -1670,6 +1832,7 @@ mod tests {
             coordinator,
             visibility: WatchVisibilityTracker::new(),
             touch: TouchTracker::new(),
+            trigger: TriggerState::new(),
             on_event: |_| {},
             shared_status,
             shared_diagnostics,
@@ -1680,6 +1843,9 @@ mod tests {
             urgent_upload: true,
             overlay_props_dirty: true,
             last_applied_sort_order: None,
+            cursor_overlay_ready: false,
+            cursor_appearance_sent: None,
+            last_mount_rel_sent: None,
             last_effective_mount_preset: initial_mount_preset,
             last_auto_evaded: false,
             last_interaction_locked: false,
@@ -1747,6 +1913,7 @@ mod tests {
             right_controller_index: None,
             left_pose: Some(left_ctrl),
             right_pose: None,
+            ..TrackingSnapshot::default()
         };
         let (mut worker, test_dir) = make_test_worker(
             "lost_reset",
@@ -1771,7 +1938,7 @@ mod tests {
     fn cursor_only_updates_throttle_to_20hz_and_press_uploads_immediately() {
         let mut config = OverlayConfig::default();
         config.watch_gesture.enabled = false;
-        config.touch.fingertip_offset_m = [0.0, 0.0, 0.0];
+        config.touch.pointer_offset_m = [0.0, 0.0, 0.0];
 
         let left_pose = Mat34::from_translation(0.0, 1.2, -0.4);
         let panel_w = config.width_m;
@@ -1784,20 +1951,20 @@ mod tests {
         );
         let panel_world = left_pose.mul_mat(&mount_rel);
 
-        let touch_at = |u: f32, v: f32, depth: f32| {
+        let touch_at = |u: f32, v: f32, dist: f32| {
             let lx = (u - 0.5) * panel_w;
             let ly = (0.5 - v) * panel_h;
-            let p = panel_world.transform_point(Vec3::new(lx, ly, depth));
-            Mat34::from_translation(p.x, p.y, p.z)
+            panel_world.mul_mat(&Mat34::from_translation(lx, ly, dist))
         };
 
-        // 初期ホバー位置（ボタン外・パネル内の上部余白 u=0.20, v=0.05, depth=3cm）
+        // 初期ホバー位置（ボタン外・パネル内の上部余白 u=0.20, v=0.05 を 10cm 手前から指す）
         let tracking = TrackingSnapshot {
             hmd: Some(Mat34::from_translation(0.0, 1.5, 0.0)),
             left_controller_index: Some(1),
             right_controller_index: Some(2),
             left_pose: Some(left_pose),
-            right_pose: Some(touch_at(0.20, 0.05, 0.03)),
+            right_pose: Some(touch_at(0.20, 0.05, 0.10)),
+            ..TrackingSnapshot::default()
         };
         let (mut worker, test_dir) =
             make_test_worker("throttle", config, MockBackend::new(tracking));
@@ -1808,22 +1975,187 @@ mod tests {
         assert_eq!(worker.backend.upload_calls, 1);
 
         // 16ms 後にカーソルだけ大きく移動 -> 50ms 未満なのでスロットルされ転送されない
-        worker.backend.tracking.right_pose = Some(touch_at(0.35, 0.05, 0.03));
+        worker.backend.tracking.right_pose = Some(touch_at(0.35, 0.05, 0.10));
         worker.step_frame(t0 + Duration::from_millis(16));
         assert_eq!(worker.backend.upload_calls, 1);
 
         // 55ms 後（50ms 間隔経過）-> 2 回目の転送が行われる
-        worker.backend.tracking.right_pose = Some(touch_at(0.45, 0.05, 0.03));
+        worker.backend.tracking.right_pose = Some(touch_at(0.45, 0.05, 0.10));
         worker.step_frame(t0 + Duration::from_millis(55));
         assert_eq!(worker.backend.upload_calls, 2);
 
-        // さらに 16ms 後（スロットル期間内）に押下深度へ移行 -> 即時転送される
-        worker.backend.tracking.right_pose = Some(touch_at(0.45, 0.05, 0.005));
+        // さらに 16ms 後（スロットル期間内）にトリガーを引く -> 即時転送される
+        worker.backend.tracking.right_trigger = 1.0;
         worker.step_frame(t0 + Duration::from_millis(71));
         assert_eq!(worker.backend.upload_calls, 3);
 
         worker.coordinator.cleanup();
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    /// 腕時計判定を切り、右手で左手首パネルを 10cm 手前から指すテスト用の構成を作る。
+    fn pointer_test_setup() -> (OverlayConfig, Mat34, f32, f32) {
+        let mut config = OverlayConfig::default();
+        config.watch_gesture.enabled = false;
+        config.touch.pointer_offset_m = [0.0, 0.0, 0.0];
+        let left_pose = Mat34::from_translation(0.0, 1.2, -0.4);
+        let panel_w = config.width_m;
+        let panel_h = panel_w * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+        let mount_rel = compute_mount_matrix(
+            MountPreset::LeftInnerWrist,
+            &config.custom_offset,
+            0,
+            panel_h,
+        );
+        (config, left_pose.mul_mat(&mount_rel), panel_w, panel_h)
+    }
+
+    fn pointer_tracking(left_pose: Mat34, right_pose: Mat34) -> TrackingSnapshot {
+        TrackingSnapshot {
+            hmd: Some(Mat34::from_translation(0.0, 1.5, 0.0)),
+            left_controller_index: Some(1),
+            right_controller_index: Some(2),
+            left_pose: Some(left_pose),
+            right_pose: Some(right_pose),
+            ..TrackingSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn pointing_alone_never_presses_and_trigger_presses_once_per_pull() {
+        let (config, panel_world, panel_w, panel_h) = pointer_test_setup();
+        let left_pose = Mat34::from_translation(0.0, 1.2, -0.4);
+        let aim = |u: f32, v: f32| {
+            let lx = (u - 0.5) * panel_w;
+            let ly = (0.5 - v) * panel_h;
+            panel_world.mul_mat(&Mat34::from_translation(lx, ly, 0.10))
+        };
+        let tracking = pointer_tracking(left_pose, aim(0.05, 0.02));
+        let (mut worker, test_dir) =
+            make_test_worker("pointer_press", config, MockBackend::new(tracking));
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        worker.step_frame(t0);
+
+        let target = worker
+            .last_targets
+            .iter()
+            .find(|t| t.id == "action")
+            .cloned()
+            .expect("action target");
+        let (bu, bv) = (
+            (target.u_min + target.u_max) * 0.5,
+            (target.v_min + target.v_max) * 0.5,
+        );
+
+        // ボタンを指し続けるだけでは押されない
+        worker.backend.tracking.right_pose = Some(aim(bu, bv));
+        for i in 1..20 {
+            worker.step_frame(ms(16 * i));
+        }
+        assert_eq!(worker.last_hovered_id.as_deref(), Some("action"));
+        assert_eq!(worker.backend.haptic_calls, 0);
+
+        // トリガーを引くと 1 回だけ押される（引いたままでは繰り返さない）
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(400));
+        worker.step_frame(ms(416));
+        worker.step_frame(ms(900));
+        assert_eq!(worker.backend.haptic_calls, 1);
+
+        // 離して引き直すと再び押される
+        worker.backend.tracking.right_trigger = 0.0;
+        worker.step_frame(ms(950));
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(1000));
+        assert_eq!(worker.backend.haptic_calls, 2);
+
+        // パネルの外でトリガーを引いたままボタンへ重ねても押されない
+        worker.backend.tracking.right_trigger = 0.0;
+        worker.step_frame(ms(1400));
+        worker.backend.tracking.right_pose = Some(aim(1.6, bv));
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(1420));
+        worker.backend.tracking.right_pose = Some(aim(bu, bv));
+        worker.step_frame(ms(1440));
+        assert_eq!(worker.backend.haptic_calls, 2);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn cursor_overlay_moves_without_resending_panel_image_or_pose() {
+        let (config, panel_world, panel_w, panel_h) = pointer_test_setup();
+        let left_pose = Mat34::from_translation(0.0, 1.2, -0.4);
+        let aim = |u: f32, v: f32| {
+            let lx = (u - 0.5) * panel_w;
+            let ly = (0.5 - v) * panel_h;
+            panel_world.mul_mat(&Mat34::from_translation(lx, ly, 0.10))
+        };
+        let tracking = pointer_tracking(left_pose, aim(0.10, 0.03));
+        let (mut worker, test_dir) =
+            make_test_worker("cursor_overlay", config, MockBackend::new(tracking));
+        worker.cursor_overlay_ready = true;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        worker.step_frame(t0);
+        assert_eq!(worker.backend.upload_calls, 1);
+        assert_eq!(worker.backend.transform_calls, 1);
+        assert!(worker.backend.cursor_visible);
+        assert_eq!(worker.backend.cursor_appearance_calls, 1);
+
+        // ボタンの無い余白でカーソルを動かしてもパネル画像・パネル位置は送り直さない
+        for (i, u) in [0.15, 0.20, 0.25, 0.30].into_iter().enumerate() {
+            worker.backend.tracking.right_pose = Some(aim(u, 0.03));
+            worker.step_frame(ms(100 * (i as u64 + 1)));
+        }
+        assert_eq!(worker.backend.upload_calls, 1);
+        assert_eq!(worker.backend.transform_calls, 1);
+        assert!(worker.backend.cursor_visible);
+
+        // トリガーを引くとカーソルの色だけ変わる
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(600));
+        assert_eq!(worker.backend.upload_calls, 1);
+        assert_eq!(worker.backend.cursor_appearance_calls, 2);
+
+        // パネルの外を指すとカーソルを隠す
+        worker.backend.tracking.right_pose = Some(aim(1.8, 0.03));
+        worker.step_frame(ms(700));
+        assert!(!worker.backend.cursor_visible);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn peer_heartbeat_alone_does_not_count_as_visible_change() {
+        let peer = PeerInfo {
+            app_id: "a".to_string(),
+            display_name: "A".to_string(),
+            short_label: "A".to_string(),
+            accent_hex: "#006494".to_string(),
+            hand: HandSide::Left,
+            mount_preset: MountPreset::LeftInnerWrist,
+            pid: 1,
+            updated_at_ms: 1_000,
+        };
+        let later = PeerInfo {
+            updated_at_ms: 2_000,
+            ..peer.clone()
+        };
+        assert!(!peers_differ_visibly(std::slice::from_ref(&peer), &[later]));
+        let renamed = PeerInfo {
+            short_label: "B".to_string(),
+            ..peer.clone()
+        };
+        assert!(peers_differ_visibly(
+            std::slice::from_ref(&peer),
+            &[renamed]
+        ));
+        assert!(peers_differ_visibly(&[peer], &[]));
     }
 
     #[test]
@@ -1839,6 +2171,7 @@ mod tests {
                 0.0,
             )),
             right_pose: None,
+            ..TrackingSnapshot::default()
         };
         let mut backend = MockBackend::new(tracking);
         backend.external_conflicts = vec!["OVR Toolkit".to_string()];
@@ -1902,6 +2235,7 @@ mod tests {
             right_controller_index: None,
             left_pose: Some(Mat34::from_translation(0.0, 1.38, -0.35)),
             right_pose: None,
+            ..TrackingSnapshot::default()
         };
         let mut backend = MockBackend::new(tracking);
         backend.external_conflicts = vec!["XSOverlay".to_string()];
@@ -1939,18 +2273,15 @@ mod tests {
             panel_h,
         );
         let panel_world = left_ctrl.mul_mat(&mount_rel);
-        let touch_world = panel_world.transform_point(Vec3::new(0.0, 0.0, 0.008));
+        let pointer_pose = panel_world.mul_mat(&Mat34::from_translation(0.0, 0.0, 0.10));
 
         let tracking = TrackingSnapshot {
             hmd: Some(Mat34::from_translation(0.0, 1.60, 0.0)),
             left_controller_index: Some(1),
             right_controller_index: Some(2),
             left_pose: Some(left_ctrl),
-            right_pose: Some(Mat34::from_translation(
-                touch_world.x,
-                touch_world.y,
-                touch_world.z,
-            )),
+            right_pose: Some(pointer_pose),
+            ..TrackingSnapshot::default()
         };
 
         let log_dir = std::env::temp_dir().join(format!("toolkit_vr_diag_{}", std::process::id()));
@@ -1966,7 +2297,7 @@ mod tests {
             diagnostics_log_path: Some(text_log.to_string_lossy().to_string()),
             ..OverlayConfig::default()
         };
-        config.touch.fingertip_offset_m = [0.0, 0.0, 0.0];
+        config.touch.pointer_offset_m = [0.0, 0.0, 0.0];
 
         let (mut worker, test_dir) = make_test_worker("diag", config, backend);
         let t0 = Instant::now();
@@ -1980,7 +2311,8 @@ mod tests {
         assert!(diag.right_controller_pose.is_some());
         assert!(diag.touch_local_u.is_some());
         assert!(diag.touch_local_v.is_some());
-        assert!(diag.touch_depth_m.is_some());
+        assert!(diag.pointer_distance_m.is_some());
+        assert!(!diag.trigger_pressed);
         assert!(diag.watch_distance_m.is_some());
         assert!(diag.watch_normal_angle_deg.is_some());
         assert!(diag.watch_gaze_angle_deg.is_some());
@@ -2095,7 +2427,8 @@ mod tests {
             panel_world_pose: None,
             touch_local_u: Some(0.5),
             touch_local_v: Some(0.5),
-            touch_depth_m: Some(0.01),
+            pointer_distance_m: Some(0.10),
+            trigger_pressed: false,
             interaction_locked: false,
             cursor_pressing: false,
             hovered_button_id: None,
@@ -2250,26 +2583,27 @@ mod tests {
             evade_sort_order_boost: 200,
             ..OverlayConfig::default()
         };
-        config.touch.fingertip_offset_m = [0.0, 0.0, 0.0];
+        config.touch.pointer_offset_m = [0.0, 0.0, 0.0];
 
         let left_pose =
             Mat34::from_translation_euler_deg(Vec3::new(0.0, 1.38, -0.35), 0.0, -90.0, 0.0);
         let panel_h = config.width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
         let custom_offset = config.custom_offset;
-        let hover_pose_for = |preset: MountPreset, depth_m: f32| {
+        // パネル中心から横へ side_m ずらした位置を 10cm 手前から指す姿勢
+        let aim_pose_for = |preset: MountPreset, side_m: f32| {
             let rel = compute_mount_matrix(preset, &custom_offset, 0, panel_h);
             let panel_world = left_pose.mul_mat(&rel);
-            let p = panel_world.transform_point(Vec3::new(0.0, 0.0, depth_m));
-            Mat34::from_translation(p.x, p.y, p.z)
+            panel_world.mul_mat(&Mat34::from_translation(side_m, 0.0, 0.10))
         };
 
-        // 初期状態: 外部競合なし、腕時計を覗き込んで表示中、右手は LeftInnerWrist パネル 2cm 手前（ホバー圏内）
+        // 初期状態: 外部競合なし、腕時計を覗き込んで表示中、右手は LeftInnerWrist パネル中心を指している
         let tracking = TrackingSnapshot {
             hmd: Some(Mat34::from_translation(0.0, 1.60, 0.0)),
             left_controller_index: Some(1),
             right_controller_index: Some(2),
             left_pose: Some(left_pose),
-            right_pose: Some(hover_pose_for(MountPreset::LeftInnerWrist, 0.02)),
+            right_pose: Some(aim_pose_for(MountPreset::LeftInnerWrist, 0.0)),
+            ..TrackingSnapshot::default()
         };
         let (mut worker, test_dir) =
             make_test_worker("warp_lock", config, MockBackend::new(tracking));
@@ -2284,7 +2618,7 @@ mod tests {
         );
         assert!(!worker.last_status.auto_evaded);
 
-        // 2 フレーム目: タッチホバー中に外部競合が出現しても LeftForearm へワープしないこと
+        // 2 フレーム目: パネルを指している間に外部競合が出現しても LeftForearm へワープしないこと
         worker.backend.external_conflicts = vec!["OVR Toolkit".to_string()];
         worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL + Duration::from_millis(20));
         assert!(worker.last_interaction_locked);
@@ -2294,9 +2628,8 @@ mod tests {
         );
         assert!(!worker.last_status.auto_evaded);
 
-        // 3 フレーム目: 指をホバー圏外（15cm 手前）へ離すと自動退避が適用されること
-        worker.backend.tracking.right_pose =
-            Some(hover_pose_for(MountPreset::LeftInnerWrist, 0.15));
+        // 3 フレーム目: パネルの外（横 30cm）を指すと自動退避が適用されること
+        worker.backend.tracking.right_pose = Some(aim_pose_for(MountPreset::LeftInnerWrist, 0.30));
         worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL + Duration::from_millis(40));
         assert!(!worker.last_interaction_locked);
         assert_eq!(
@@ -2305,8 +2638,8 @@ mod tests {
         );
         assert!(worker.last_status.auto_evaded);
 
-        // 4 フレーム目: LeftForearm 上でホバー中に外部競合が消えてもワープ復帰しないこと
-        worker.backend.tracking.right_pose = Some(hover_pose_for(MountPreset::LeftForearm, 0.02));
+        // 4 フレーム目: LeftForearm のパネルを指している間に外部競合が消えてもワープ復帰しないこと
+        worker.backend.tracking.right_pose = Some(aim_pose_for(MountPreset::LeftForearm, 0.0));
         worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL + Duration::from_millis(60));
         assert!(worker.last_interaction_locked);
 
@@ -2318,8 +2651,8 @@ mod tests {
         );
         assert!(worker.last_status.auto_evaded);
 
-        // 5 フレーム目: 指を離すと LeftInnerWrist へ安全復帰すること
-        worker.backend.tracking.right_pose = Some(hover_pose_for(MountPreset::LeftForearm, 0.15));
+        // 5 フレーム目: パネルの外を指すと LeftInnerWrist へ安全復帰すること
+        worker.backend.tracking.right_pose = Some(aim_pose_for(MountPreset::LeftForearm, 0.30));
         worker.step_frame(t0 + CONFLICT_PROBE_INTERVAL * 2 + Duration::from_millis(100));
         assert_eq!(
             worker.last_status.effective_mount_preset,

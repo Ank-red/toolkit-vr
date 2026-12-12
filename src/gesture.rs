@@ -1,8 +1,8 @@
-//! 腕時計チラ見ジェスチャー判定および物理タッチ状態機械。
+//! 腕時計チラ見ジェスチャー判定および指してトリガーで押す操作の状態機械。
 
 use std::time::{Duration, Instant};
 
-use crate::math::{Mat34, PanelLocalPoint, angle_between_deg};
+use crate::math::{Mat34, PanelRayHit, angle_between_deg};
 use crate::types::{TouchConfig, WatchGestureConfig};
 
 /// 腕時計チラ見判定で算出された距離と角度の計測値。
@@ -82,7 +82,7 @@ impl WatchVisibilityTracker {
 
     /// HMD とパネルのワールド姿勢から可視状態を更新し、最新の可視状態を返す。
     ///
-    /// `interaction_locked` が `true`（反対手がホバー圏内または押下中）かつ現在表示中の場合、
+    /// `interaction_locked` が `true`（反対手でパネルを指している）かつ現在表示中の場合、
     /// 斜めタッチ操作時の角度ブレによる非表示遷移を一時ロックして操作キャンセルを防ぐ。
     pub fn update_with_interaction_lock(
         &mut self,
@@ -168,27 +168,69 @@ pub struct TouchUpdate {
     pub hovered_id: Option<String>,
     /// このフレームで押下発火したターゲット ID。
     pub triggered_id: Option<String>,
-    /// ホバー／押下中のカーソル UV 位置。
+    /// カーソルの UV 位置（光線がパネル上に当たっている間のみ）。
     pub cursor_uv: Option<(f32, f32)>,
-    /// 現在パネル面に押し込み中かどうか。
+    /// カーソルがパネル上にある状態でトリガーを引いているかどうか。
     pub cursor_pressing: bool,
 }
 
-/// 指先ローカル座標がパネルのホバー／押下操作圏内にあるかを返す。
-pub fn is_point_in_interaction_zone(pt: PanelLocalPoint, cfg: &TouchConfig) -> bool {
-    if !pt.is_finite() {
-        return false;
-    }
-    let safe_cfg = cfg.sanitized();
-    let inside_panel = (0.0..=1.0).contains(&pt.u) && (0.0..=1.0).contains(&pt.v);
-    let min_hover = safe_cfg.press_min_depth_m - 0.005;
-    inside_panel && pt.depth_m >= min_hover && pt.depth_m <= safe_cfg.hover_depth_m
+/// トリガーを引いたとみなす押し込み量。
+pub const TRIGGER_PRESS_THRESHOLD: f32 = 0.70;
+/// トリガーを離したとみなす押し込み量。
+pub const TRIGGER_RELEASE_THRESHOLD: f32 = 0.30;
+
+/// トリガーの押し込み量 (0.0..=1.0) からヒステリシス付きで押下状態を判定する。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TriggerState {
+    pressed: bool,
 }
 
-/// 反対側コントローラ先端による物理タッチ状態機械。
+impl TriggerState {
+    /// 新しい判定器を生成する（初期状態は離している）。
+    pub const fn new() -> Self {
+        Self { pressed: false }
+    }
+
+    /// 現在の押下状態を返す。
+    pub const fn is_pressed(&self) -> bool {
+        self.pressed
+    }
+
+    /// 押し込み量を反映し、最新の押下状態を返す。非有限値は離したものとして扱う。
+    pub fn update(&mut self, value: f32) -> bool {
+        let v = if value.is_finite() { value } else { 0.0 };
+        if self.pressed {
+            if v <= TRIGGER_RELEASE_THRESHOLD {
+                self.pressed = false;
+            }
+        } else if v >= TRIGGER_PRESS_THRESHOLD {
+            self.pressed = true;
+        }
+        self.pressed
+    }
+
+    /// 押下状態を離した状態へ戻す。
+    pub fn reset(&mut self) {
+        self.pressed = false;
+    }
+}
+
+/// 光線の当たり位置がパネルの操作圏内（パネル矩形内かつ最大距離以内）にあるかを返す。
+pub fn is_hit_in_interaction_zone(hit: PanelRayHit, cfg: &TouchConfig) -> bool {
+    hit.is_finite()
+        && hit.is_inside_panel()
+        && hit.distance_m >= 0.0
+        && hit.distance_m <= cfg.sanitized().ray_max_distance_m
+}
+
+/// 反対側コントローラで指してトリガーで押す操作の状態機械。
+///
+/// トリガーを引いた瞬間（離した状態から引いた状態へ変わったフレーム）に
+/// カーソル下のボタンだけを押下する。トリガーを引いたままカーソルをボタンへ
+/// 重ねても押下しない。
 #[derive(Debug, Clone, Default)]
 pub struct TouchTracker {
-    latched: bool,
+    trigger_was_pressed: bool,
     last_trigger: Option<Instant>,
 }
 
@@ -196,65 +238,47 @@ impl TouchTracker {
     /// 新しいタッチトラッカーを生成する。
     pub const fn new() -> Self {
         Self {
-            latched: false,
+            trigger_was_pressed: false,
             last_trigger: None,
         }
     }
 
-    /// 押下ラッチをリセットする。
-    pub fn reset(&mut self) {
-        self.latched = false;
-    }
-
-    /// 指先ローカル座標とターゲット一覧からホバー・押下を判定する。
+    /// 光線の当たり位置・トリガー状態・ターゲット一覧からホバー・押下を判定する。
     pub fn update(
         &mut self,
-        point: Option<PanelLocalPoint>,
+        hit: Option<PanelRayHit>,
+        trigger_pressed: bool,
         targets: &[TouchTarget],
         cfg: &TouchConfig,
         panel_visible: bool,
         now: Instant,
     ) -> TouchUpdate {
+        let trigger_edge = trigger_pressed && !self.trigger_was_pressed;
+        self.trigger_was_pressed = trigger_pressed;
+
         if !panel_visible {
-            self.latched = false;
             return TouchUpdate::default();
         }
-        let Some(pt) = point.filter(|p| p.is_finite()) else {
-            self.latched = false;
+        let Some(hit) = hit.filter(|h| is_hit_in_interaction_zone(*h, cfg)) else {
             return TouchUpdate::default();
         };
 
         let safe_cfg = cfg.sanitized();
-        let inside_panel = (0.0..=1.0).contains(&pt.u) && (0.0..=1.0).contains(&pt.v);
-        if !inside_panel || pt.depth_m > safe_cfg.release_depth_m {
-            self.latched = false;
-        }
-
-        let min_press = safe_cfg.press_min_depth_m;
-        let min_hover = min_press - 0.005;
-        let in_hover_depth = pt.depth_m >= min_hover && pt.depth_m <= safe_cfg.hover_depth_m;
-        if !inside_panel || !in_hover_depth {
-            return TouchUpdate::default();
-        }
-
         let hovered_id = targets
             .iter()
-            .find(|t| t.enabled && t.contains(pt.u, pt.v))
+            .find(|t| t.enabled && t.contains(hit.u, hit.v))
             .map(|t| t.id.clone());
 
-        let is_pressing = pt.depth_m >= min_press && pt.depth_m <= safe_cfg.press_depth_m;
         let debounce = Duration::from_millis(safe_cfg.debounce_ms);
         let debounce_ok = self
             .last_trigger
             .is_none_or(|prev| now.duration_since(prev) >= debounce);
 
         let mut triggered_id = None;
-        if is_pressing
-            && !self.latched
+        if trigger_edge
             && debounce_ok
             && let Some(ref hit_id) = hovered_id
         {
-            self.latched = true;
             self.last_trigger = Some(now);
             triggered_id = Some(hit_id.clone());
         }
@@ -262,8 +286,8 @@ impl TouchTracker {
         TouchUpdate {
             hovered_id,
             triggered_id,
-            cursor_uv: Some((pt.u, pt.v)),
-            cursor_pressing: is_pressing,
+            cursor_uv: Some((hit.u, hit.v)),
+            cursor_pressing: trigger_pressed,
         }
     }
 }
@@ -300,89 +324,129 @@ mod tests {
         assert!(tracker.update(&hmd, &facing, &cfg));
     }
 
-    #[test]
-    fn touch_press_respects_latch_and_debounce() {
-        let cfg = TouchConfig::default();
-        let mut tracker = TouchTracker::new();
-        let targets = vec![TouchTarget {
+    fn hit(u: f32, v: f32) -> Option<PanelRayHit> {
+        Some(PanelRayHit {
+            u,
+            v,
+            distance_m: 0.15,
+        })
+    }
+
+    fn record_target() -> Vec<TouchTarget> {
+        vec![TouchTarget {
             id: "record".to_string(),
             u_min: 0.1,
             u_max: 0.9,
             v_min: 0.2,
             v_max: 0.5,
             enabled: true,
-        }];
+        }]
+    }
+
+    #[test]
+    fn pointing_without_trigger_only_hovers() {
+        let cfg = TouchConfig::default();
+        let mut tracker = TouchTracker::new();
+        let targets = record_target();
         let t0 = Instant::now();
 
-        // ホバーのみ（3cm 手前）
-        let hover = tracker.update(
-            Some(PanelLocalPoint {
-                u: 0.5,
-                v: 0.35,
-                depth_m: 0.03,
-            }),
-            &targets,
-            &cfg,
-            true,
-            t0,
-        );
-        assert_eq!(hover.hovered_id.as_deref(), Some("record"));
-        assert!(hover.triggered_id.is_none());
+        for i in 0..10 {
+            let upd = tracker.update(
+                hit(0.5, 0.35),
+                false,
+                &targets,
+                &cfg,
+                true,
+                t0 + Duration::from_millis(16 * i),
+            );
+            assert_eq!(upd.hovered_id.as_deref(), Some("record"));
+            assert!(upd.triggered_id.is_none());
+            assert!(!upd.cursor_pressing);
+        }
+    }
 
-        // 押し込み（0.8cm 手前）→ 発火
-        let press1 = tracker.update(
-            Some(PanelLocalPoint {
-                u: 0.5,
-                v: 0.35,
-                depth_m: 0.008,
-            }),
-            &targets,
-            &cfg,
-            true,
-            t0 + Duration::from_millis(50),
-        );
+    #[test]
+    fn trigger_press_fires_once_on_rising_edge_and_respects_debounce() {
+        let cfg = TouchConfig::default();
+        let mut tracker = TouchTracker::new();
+        let targets = record_target();
+        let t0 = Instant::now();
+
+        let _ = tracker.update(hit(0.5, 0.35), false, &targets, &cfg, true, t0);
+
+        // 引いた瞬間に発火
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let press1 = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(50));
         assert_eq!(press1.triggered_id.as_deref(), Some("record"));
+        assert!(press1.cursor_pressing);
 
-        // 押し込み継続中はラッチにより二重発火しない
-        let hold = tracker.update(
-            Some(PanelLocalPoint {
-                u: 0.5,
-                v: 0.35,
-                depth_m: 0.005,
-            }),
-            &targets,
-            &cfg,
-            true,
-            t0 + Duration::from_millis(600),
-        );
+        // 引いたままでは二重発火しない
+        let hold = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(600));
         assert!(hold.triggered_id.is_none());
 
-        // 3cm まで離脱してラッチ解除
-        let _ = tracker.update(
-            Some(PanelLocalPoint {
-                u: 0.5,
-                v: 0.35,
-                depth_m: 0.035,
-            }),
-            &targets,
-            &cfg,
-            true,
-            t0 + Duration::from_millis(700),
-        );
+        // 離して引き直すと再発火する（前回から 350ms 以上経過）
+        let _ = tracker.update(hit(0.5, 0.35), false, &targets, &cfg, true, ms(650));
+        let again = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(670));
+        assert_eq!(again.triggered_id.as_deref(), Some("record"));
 
-        // 再押下（デバウンス経過済み）→ 再発火
-        let press2 = tracker.update(
-            Some(PanelLocalPoint {
-                u: 0.5,
-                v: 0.35,
-                depth_m: 0.008,
-            }),
+        // 前回の発火から 350ms 以内の引き直しは発火しない
+        let _ = tracker.update(hit(0.5, 0.35), false, &targets, &cfg, true, ms(700));
+        let bounced = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(720));
+        assert!(bounced.triggered_id.is_none());
+    }
+
+    #[test]
+    fn sweeping_onto_button_with_trigger_held_does_not_fire() {
+        let cfg = TouchConfig::default();
+        let mut tracker = TouchTracker::new();
+        let targets = record_target();
+        let t0 = Instant::now();
+
+        // パネル外でトリガーを引き、そのままボタンへ重ねる
+        let _ = tracker.update(None, true, &targets, &cfg, true, t0);
+        let swept = tracker.update(
+            hit(0.5, 0.35),
+            true,
             &targets,
             &cfg,
             true,
-            t0 + Duration::from_millis(750),
+            t0 + Duration::from_millis(100),
         );
-        assert_eq!(press2.triggered_id.as_deref(), Some("record"));
+        assert_eq!(swept.hovered_id.as_deref(), Some("record"));
+        assert!(swept.triggered_id.is_none());
+    }
+
+    #[test]
+    fn hits_outside_panel_or_beyond_reach_are_ignored() {
+        let cfg = TouchConfig::default();
+        let mut tracker = TouchTracker::new();
+        let targets = record_target();
+        let t0 = Instant::now();
+
+        let outside = tracker.update(hit(1.2, 0.35), true, &targets, &cfg, true, t0);
+        assert!(outside.cursor_uv.is_none());
+        assert!(outside.triggered_id.is_none());
+
+        let far = Some(PanelRayHit {
+            u: 0.5,
+            v: 0.35,
+            distance_m: cfg.ray_max_distance_m + 0.1,
+        });
+        let _ = tracker.update(None, false, &targets, &cfg, true, t0);
+        let upd = tracker.update(far, true, &targets, &cfg, true, t0);
+        assert!(upd.cursor_uv.is_none());
+        assert!(upd.triggered_id.is_none());
+    }
+
+    #[test]
+    fn trigger_state_uses_hysteresis_and_rejects_non_finite_values() {
+        let mut st = TriggerState::new();
+        assert!(!st.update(0.5));
+        assert!(st.update(0.8));
+        assert!(st.update(0.5));
+        assert!(!st.update(0.2));
+        assert!(st.update(1.0));
+        assert!(!st.update(f32::NAN));
     }
 
     #[test]
@@ -400,38 +464,6 @@ mod tests {
 
         // ロック解除すると通常通り非表示に戻る
         assert!(!tracker.update_with_interaction_lock(&hmd, &tilted_75, &cfg, false));
-    }
-
-    #[test]
-    fn touch_press_tolerates_penetration_down_to_press_min_depth() {
-        let cfg = TouchConfig::default();
-        assert!((cfg.press_min_depth_m - (-0.045)).abs() < 1e-6);
-
-        let mut tracker = TouchTracker::new();
-        let targets = vec![TouchTarget {
-            id: "btn".to_string(),
-            u_min: 0.1,
-            u_max: 0.9,
-            v_min: 0.1,
-            v_max: 0.9,
-            enabled: true,
-        }];
-        let t0 = Instant::now();
-
-        // 裏抜け -3.8cm（旧仕様 -2.0cm では消失していた深度）でも押下認識する
-        let deep_press = tracker.update(
-            Some(PanelLocalPoint {
-                u: 0.5,
-                v: 0.5,
-                depth_m: -0.038,
-            }),
-            &targets,
-            &cfg,
-            true,
-            t0,
-        );
-        assert_eq!(deep_press.triggered_id.as_deref(), Some("btn"));
-        assert!(deep_press.cursor_pressing);
     }
 
     #[test]
@@ -465,14 +497,14 @@ mod tests {
         let away = Mat34::from_translation(0.0, 0.0, -5.0);
         assert!(!vis.update(&hmd, &away, &bad_cfg));
 
-        // 非有限タッチ座標は操作圏外扱いになり発火しない
+        // 非有限の当たり位置は操作圏外扱いになり発火しない
         let touch_cfg = TouchConfig::default();
-        let nan_pt = PanelLocalPoint {
+        let nan_hit = PanelRayHit {
             u: f32::NAN,
             v: 0.5,
-            depth_m: 0.005,
+            distance_m: 0.1,
         };
-        assert!(!is_point_in_interaction_zone(nan_pt, &touch_cfg));
+        assert!(!is_hit_in_interaction_zone(nan_hit, &touch_cfg));
 
         let mut touch = TouchTracker::new();
         let targets = vec![TouchTarget {
@@ -483,7 +515,14 @@ mod tests {
             v_max: 1.0,
             enabled: true,
         }];
-        let upd = touch.update(Some(nan_pt), &targets, &touch_cfg, true, Instant::now());
+        let upd = touch.update(
+            Some(nan_hit),
+            true,
+            &targets,
+            &touch_cfg,
+            true,
+            Instant::now(),
+        );
         assert!(upd.hovered_id.is_none());
         assert!(upd.triggered_id.is_none());
         assert!(upd.cursor_uv.is_none());

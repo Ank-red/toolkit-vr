@@ -22,6 +22,10 @@ pub struct TrackingSnapshot {
     pub left_pose: Option<Mat34>,
     /// 右手コントローラのワールド変換行列。
     pub right_pose: Option<Mat34>,
+    /// 左手コントローラのトリガー押し込み量 (0.0..=1.0、取得できない場合は 0.0)。
+    pub left_trigger: f32,
+    /// 右手コントローラのトリガー押し込み量 (0.0..=1.0、取得できない場合は 0.0)。
+    pub right_trigger: f32,
 }
 
 /// オーバーレイランタイム（SteamVR / テストモック）の共通バックエンドトレイト。
@@ -62,7 +66,7 @@ pub trait OverlayBackend: Send {
 
     /// オーバーレイの入力方式を無効化（`VROverlayInputMethod_None`）する。
     ///
-    /// 物理タッチ専用時に OVR Toolkit / XSOverlay 等のレーザーフォーカスと
+    /// 自前の光線判定で操作するため、OVR Toolkit / XSOverlay 等のレーザーフォーカスと
     /// 衝突しないよう明示設定するために使用する。
     fn set_overlay_input_method_none(&mut self) -> Result<(), OverlayError> {
         Ok(())
@@ -98,6 +102,36 @@ pub trait OverlayBackend: Send {
     /// コントローラへ短い触覚ハプティクスパルスを送る。
     fn trigger_haptic_pulse(&mut self, device_index: u32, duration_us: u16);
 
+    /// パネルの上に重ねるカーソル専用オーバーレイを作成する（既に存在する場合は再利用）。
+    ///
+    /// カーソルを別のオーバーレイへ分けることで、カーソルが動くたびにパネル画像全体を
+    /// 送り直さずに済む。対応しないバックエンドは `Ok(false)` を返し、その場合は
+    /// カーソルをパネル画像へ合成して表示する。
+    fn ensure_cursor_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
+        Ok(false)
+    }
+
+    /// カーソル専用オーバーレイの画像（トップダウン RGBA8888）・横幅 [m]・描画優先度を設定する。
+    fn set_cursor_appearance(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _width_m: f32,
+        _sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// カーソル専用オーバーレイを指定デバイスの相対姿勢へ置いて表示する。`None` で非表示にする。
+    fn set_cursor_pose(
+        &mut self,
+        _device_index: u32,
+        _transform: Option<&Mat34>,
+    ) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
     /// 既知の外部オーバーレイキーを探索し、検出された表示名一覧を返す。
     fn detect_external_overlays(&mut self, extra_keys: &[String]) -> Vec<String>;
 }
@@ -113,6 +147,9 @@ pub struct NullBackend {
     applied_flags: Vec<(i32, bool)>,
     last_haptic_count: u32,
     upload_count: u32,
+    cursor_overlay_supported: bool,
+    cursor_visible: bool,
+    cursor_appearance_count: u32,
 }
 
 impl NullBackend {
@@ -127,7 +164,27 @@ impl NullBackend {
             applied_flags: Vec::new(),
             last_haptic_count: 0,
             upload_count: 0,
+            cursor_overlay_supported: false,
+            cursor_visible: false,
+            cursor_appearance_count: 0,
         }
+    }
+
+    /// カーソル専用オーバーレイに対応したことにする（テスト検証用）。
+    #[must_use]
+    pub const fn with_cursor_overlay(mut self) -> Self {
+        self.cursor_overlay_supported = true;
+        self
+    }
+
+    /// カーソル専用オーバーレイが表示中かどうかを返す（テスト検証用）。
+    pub const fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    /// カーソル専用オーバーレイの見た目を設定した回数を返す（テスト検証用）。
+    pub const fn cursor_appearance_count(&self) -> u32 {
+        self.cursor_appearance_count
     }
 
     /// 検出されたことにする外部オーバーレイ名を設定する。
@@ -173,6 +230,7 @@ impl OverlayBackend for NullBackend {
     fn disconnect(&mut self) {
         self.connected = false;
         self.visible = false;
+        self.cursor_visible = false;
     }
 
     fn ensure_overlay(&mut self, _key: &str, _name: &str) -> Result<(), OverlayError> {
@@ -226,6 +284,31 @@ impl OverlayBackend for NullBackend {
 
     fn trigger_haptic_pulse(&mut self, _device_index: u32, _duration_us: u16) {
         self.last_haptic_count = self.last_haptic_count.saturating_add(1);
+    }
+
+    fn ensure_cursor_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
+        Ok(self.cursor_overlay_supported)
+    }
+
+    fn set_cursor_appearance(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _width_m: f32,
+        _sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        self.cursor_appearance_count = self.cursor_appearance_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn set_cursor_pose(
+        &mut self,
+        _device_index: u32,
+        transform: Option<&Mat34>,
+    ) -> Result<(), OverlayError> {
+        self.cursor_visible = transform.is_some();
+        Ok(())
     }
 
     fn detect_external_overlays(&mut self, _extra_keys: &[String]) -> Vec<String> {
