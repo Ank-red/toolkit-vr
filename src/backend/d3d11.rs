@@ -1,0 +1,295 @@
+//! パネル画像を OpenVR へ GPU テクスチャとして渡すための最小限の Direct3D 11 ラッパー（Windows 専用）。
+//!
+//! `SetOverlayRaw` は呼び出しのたびにランタイム側で新しいテクスチャを作り直すため、
+//! 更新が続くと表示が一瞬消えたり更新が反映されなくなったりする。
+//! ここでは `d3d11.dll` を実行時に読み込み、2 枚のテクスチャへ交互に書き込んで
+//! `SetOverlayTexture` へ渡せるようにする（追加の依存クレートは使わない）。
+
+use std::ffi::c_void;
+use std::path::Path;
+
+use libloading::Library;
+
+use super::openvr::load_system_library;
+
+/// `D3D_DRIVER_TYPE_HARDWARE`
+const D3D_DRIVER_TYPE_HARDWARE: i32 = 1;
+/// `D3D11_SDK_VERSION`
+const D3D11_SDK_VERSION: u32 = 7;
+/// `DXGI_FORMAT_R8G8B8A8_UNORM`
+const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 0x1c;
+/// `D3D11_USAGE_DEFAULT`
+const D3D11_USAGE_DEFAULT: u32 = 0;
+/// `D3D11_BIND_SHADER_RESOURCE`
+const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+
+/// `IUnknown::Release` の vtable 位置。
+const VTBL_RELEASE: usize = 2;
+/// `ID3D11Device::CreateTexture2D` の vtable 位置。
+const VTBL_DEVICE_CREATE_TEXTURE_2D: usize = 5;
+/// `ID3D11DeviceContext::UpdateSubresource` の vtable 位置。
+const VTBL_CONTEXT_UPDATE_SUBRESOURCE: usize = 48;
+/// `ID3D11DeviceContext::Flush` の vtable 位置。
+const VTBL_CONTEXT_FLUSH: usize = 111;
+
+/// 交互に書き込むテクスチャの枚数。
+const TEXTURE_COUNT: usize = 2;
+
+type D3d11CreateDeviceFn = unsafe extern "system" fn(
+    p_adapter: *mut c_void,
+    driver_type: i32,
+    software: *mut c_void,
+    flags: u32,
+    p_feature_levels: *const u32,
+    feature_levels: u32,
+    sdk_version: u32,
+    pp_device: *mut *mut c_void,
+    p_feature_level: *mut u32,
+    pp_immediate_context: *mut *mut c_void,
+) -> i32;
+type ReleaseFn = unsafe extern "system" fn(this: *mut c_void) -> u32;
+type CreateTexture2dFn = unsafe extern "system" fn(
+    this: *mut c_void,
+    p_desc: *const Texture2dDesc,
+    p_initial_data: *const c_void,
+    pp_texture: *mut *mut c_void,
+) -> i32;
+type UpdateSubresourceFn = unsafe extern "system" fn(
+    this: *mut c_void,
+    p_dst_resource: *mut c_void,
+    dst_subresource: u32,
+    p_dst_box: *const c_void,
+    p_src_data: *const c_void,
+    src_row_pitch: u32,
+    src_depth_pitch: u32,
+);
+type FlushFn = unsafe extern "system" fn(this: *mut c_void);
+
+/// `DXGI_SAMPLE_DESC`
+#[repr(C)]
+struct SampleDesc {
+    count: u32,
+    quality: u32,
+}
+
+/// `D3D11_TEXTURE2D_DESC`
+#[repr(C)]
+struct Texture2dDesc {
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_size: u32,
+    format: u32,
+    sample_desc: SampleDesc,
+    usage: u32,
+    bind_flags: u32,
+    cpu_access_flags: u32,
+    misc_flags: u32,
+}
+
+/// COM オブジェクトの vtable から指定位置の関数ポインタを読む。
+///
+/// # Safety
+/// `obj` は有効な COM オブジェクトであり、`idx` はそのインタフェースの宣言順で正しい位置であること。
+unsafe fn vtable_fn<T: Copy>(obj: *mut c_void, idx: usize) -> T {
+    // SAFETY: COM オブジェクトの先頭ワードは vtable（関数ポインタ配列）へのポインタである。
+    unsafe {
+        let vtbl = *obj.cast::<*const *const c_void>();
+        let raw = *vtbl.add(idx);
+        std::mem::transmute_copy(&raw)
+    }
+}
+
+/// COM オブジェクトの参照を 1 つ解放する。
+///
+/// # Safety
+/// `obj` は NULL または有効な COM オブジェクトであること。
+unsafe fn release(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: 呼び出し元が有効な COM オブジェクトであることを保証する。
+    unsafe {
+        let release_fn = vtable_fn::<ReleaseFn>(obj, VTBL_RELEASE);
+        release_fn(obj);
+    }
+}
+
+/// パネル画像用の D3D11 デバイスと交互書き込み用テクスチャ。
+pub(super) struct D3d11PanelTextures {
+    device: *mut c_void,
+    context: *mut c_void,
+    textures: [*mut c_void; TEXTURE_COUNT],
+    size: (u32, u32),
+    next: usize,
+    // 重要: COM オブジェクトを解放した後に DLL を解放するため最後に宣言する。
+    _lib: Library,
+}
+
+impl D3d11PanelTextures {
+    /// ハードウェア D3D11 デバイスを作成する。作成できない環境ではエラーを返す。
+    pub(super) fn new() -> Result<Self, String> {
+        // SAFETY: System32 の d3d11.dll を安全な検索順序で読み込む。
+        let lib = unsafe { load_system_library(Path::new("d3d11.dll")) }
+            .map_err(|e| format!("d3d11.dll を読み込めません: {e}"))?;
+        // SAFETY: d3d11.dll が公開する `D3D11CreateDevice` を解決する。
+        let create_device: D3d11CreateDeviceFn = unsafe {
+            *lib.get::<D3d11CreateDeviceFn>(b"D3D11CreateDevice\0")
+                .map_err(|e| format!("D3D11CreateDevice を解決できません: {e}"))?
+        };
+        let mut device = std::ptr::null_mut();
+        let mut context = std::ptr::null_mut();
+        let mut feature_level = 0_u32;
+        // SAFETY: 既定アダプタ・ハードウェアドライバで D3D11 デバイスを作成する。
+        let hr = unsafe {
+            create_device(
+                std::ptr::null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut device,
+                &mut feature_level,
+                &mut context,
+            )
+        };
+        if hr < 0 || device.is_null() || context.is_null() {
+            // SAFETY: 取得できたものだけを解放する。
+            unsafe {
+                release(context);
+                release(device);
+            }
+            return Err(format!("D3D11CreateDevice が失敗しました (0x{hr:08x})"));
+        }
+        Ok(Self {
+            device,
+            context,
+            textures: [std::ptr::null_mut(); TEXTURE_COUNT],
+            size: (0, 0),
+            next: 0,
+            _lib: lib,
+        })
+    }
+
+    /// RGBA 画像を次のテクスチャへ書き込み、そのテクスチャ（`ID3D11Texture2D*`）を返す。
+    pub(super) fn write(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<*mut c_void, String> {
+        let expected_len = (width as usize) * (height as usize) * 4;
+        if rgba.len() != expected_len || width == 0 || height == 0 {
+            return Err("RGBA バッファ長が寸法と一致しません".to_string());
+        }
+        if self.size != (width, height) {
+            self.release_textures();
+            for idx in 0..TEXTURE_COUNT {
+                self.textures[idx] = self.create_texture(width, height)?;
+            }
+            self.size = (width, height);
+            self.next = 0;
+        }
+        let texture = self.textures[self.next];
+        // SAFETY: 有効なデバイスコンテキストとテクスチャに、寸法どおりの連続 RGBA を書き込む。
+        unsafe {
+            let update =
+                vtable_fn::<UpdateSubresourceFn>(self.context, VTBL_CONTEXT_UPDATE_SUBRESOURCE);
+            update(
+                self.context,
+                texture,
+                0,
+                std::ptr::null(),
+                rgba.as_ptr().cast::<c_void>(),
+                width * 4,
+                0,
+            );
+            let flush = vtable_fn::<FlushFn>(self.context, VTBL_CONTEXT_FLUSH);
+            flush(self.context);
+        }
+        self.next = (self.next + 1) % TEXTURE_COUNT;
+        Ok(texture)
+    }
+
+    fn create_texture(&self, width: u32, height: u32) -> Result<*mut c_void, String> {
+        let desc = Texture2dDesc {
+            width,
+            height,
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut texture = std::ptr::null_mut();
+        // SAFETY: 有効なデバイスに対し、初期データなしでテクスチャを作成する。
+        let hr = unsafe {
+            let create = vtable_fn::<CreateTexture2dFn>(self.device, VTBL_DEVICE_CREATE_TEXTURE_2D);
+            create(self.device, &desc, std::ptr::null(), &mut texture)
+        };
+        if hr < 0 || texture.is_null() {
+            return Err(format!("CreateTexture2D が失敗しました (0x{hr:08x})"));
+        }
+        Ok(texture)
+    }
+
+    fn release_textures(&mut self) {
+        for slot in &mut self.textures {
+            // SAFETY: 自身が作成したテクスチャのみを解放する。
+            unsafe { release(*slot) };
+            *slot = std::ptr::null_mut();
+        }
+        self.size = (0, 0);
+    }
+}
+
+impl Drop for D3d11PanelTextures {
+    fn drop(&mut self) {
+        self.release_textures();
+        // SAFETY: 自身が作成したデバイスコンテキストとデバイスを一度だけ解放する。
+        unsafe {
+            release(self.context);
+            release(self.device);
+        }
+        self.context = std::ptr::null_mut();
+        self.device = std::ptr::null_mut();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_desc_matches_d3d11_layout() {
+        assert_eq!(std::mem::size_of::<SampleDesc>(), 8);
+        assert_eq!(std::mem::size_of::<Texture2dDesc>(), 44);
+    }
+
+    #[test]
+    fn writes_alternate_between_two_textures_when_a_device_is_available() {
+        // GPU のない CI 環境ではデバイスを作れないため、その場合は検証を省略する
+        let mut textures = match D3d11PanelTextures::new() {
+            Ok(textures) => textures,
+            Err(e) => {
+                eprintln!("D3D11 デバイスを作れないため検証を省略します: {e}");
+                return;
+            }
+        };
+        let rgba = vec![255_u8; 8 * 4 * 4];
+        let first = textures.write(8, 4, &rgba).expect("first write");
+        let second = textures.write(8, 4, &rgba).expect("second write");
+        let third = textures.write(8, 4, &rgba).expect("third write");
+        assert_ne!(first, second);
+        assert_eq!(first, third);
+        assert!(textures.write(8, 4, &rgba[..10]).is_err());
+    }
+}

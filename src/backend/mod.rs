@@ -1,5 +1,7 @@
 //! VR ランタイムバックエンド抽象およびテスト用 `NullBackend`。
 
+#[cfg(windows)]
+mod d3d11;
 pub mod openvr;
 
 pub use openvr::{
@@ -26,6 +28,10 @@ pub struct TrackingSnapshot {
     pub left_trigger: f32,
     /// 右手コントローラのトリガー押し込み量 (0.0..=1.0、取得できない場合は 0.0)。
     pub right_trigger: f32,
+    /// 左手コントローラ先端（指す位置）のワールド姿勢。-Z が指す向き。取得できない場合は `None`。
+    pub left_pointer_pose: Option<Mat34>,
+    /// 右手コントローラ先端（指す位置）のワールド姿勢。-Z が指す向き。取得できない場合は `None`。
+    pub right_pointer_pose: Option<Mat34>,
 }
 
 /// オーバーレイランタイム（SteamVR / テストモック）の共通バックエンドトレイト。
