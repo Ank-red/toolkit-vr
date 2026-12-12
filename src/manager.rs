@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::openvr::OpenVrBackend;
 use crate::backend::{
-    OverlayBackend, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
+    OverlayBackend, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
     VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
 };
 use crate::coordinator::{CoordinationSnapshot, PeerCoordinator, now_unix_ms};
@@ -678,14 +678,14 @@ where
         //    操作中の自動退避／自動復帰によるパネルワープを抑止する。
         let precheck_interaction_locked = if self.visibility.is_visible() {
             let prev_preset = self.last_effective_mount_preset;
-            let (prev_mount_pose, prev_touch_pose) = match prev_preset.hand_side() {
-                HandSide::Left => (tracking.left_pose, tracking.right_pose),
-                HandSide::Right => (tracking.right_pose, tracking.left_pose),
+            let prev_mount_pose = match prev_preset.hand_side() {
+                HandSide::Left => tracking.left_pose,
+                HandSide::Right => tracking.right_pose,
             };
-            if let (Some(m_pose), Some(t_pose)) = (
-                prev_mount_pose.filter(Mat34::is_finite),
-                prev_touch_pose.filter(Mat34::is_finite),
-            ) {
+            let prev_ray = pointer_ray_pose(&tracking, prev_preset.hand_side().opposite());
+            if let (Some(m_pose), Some(t_ray)) =
+                (prev_mount_pose.filter(Mat34::is_finite), prev_ray)
+            {
                 let prev_stack_idx = match self.config.coexistence_mode {
                     CoexistenceMode::ExclusiveTab => 0,
                     CoexistenceMode::StackedOffset => self.last_peer_snapshot.stack_index,
@@ -698,7 +698,7 @@ where
                 );
                 let prev_panel_world = m_pose.mul_mat(&prev_rel);
                 pointer_hit(
-                    &t_pose,
+                    &t_ray,
                     &prev_panel_world,
                     &safe_touch,
                     safe_width_m,
@@ -787,6 +787,7 @@ where
             ),
         };
         let valid_hmd = tracking.hmd.filter(Mat34::is_finite);
+        let touch_ray = touch_pose.and(pointer_ray_pose(&tracking, mount_hand.opposite()));
         let touch_trigger_value = match mount_hand {
             HandSide::Left => tracking.right_trigger,
             HandSide::Right => tracking.left_trigger,
@@ -838,8 +839,8 @@ where
             // 反対手コントローラの光線がパネルに当たる位置を先に算出し、
             // パネルを指している間はチラ見角度ブレによる非表示を一時ロックする。
             let touch_hit = valid_panel_world.and_then(|pw| {
-                touch_pose.and_then(|t_pose| {
-                    pointer_hit(&t_pose, &pw, &safe_touch, safe_width_m, panel_height_m)
+                touch_ray.and_then(|t_ray| {
+                    pointer_hit(&t_ray, &pw, &safe_touch, safe_width_m, panel_height_m)
                 })
             });
             diag_touch_hit = touch_hit;
@@ -1284,17 +1285,50 @@ struct DiagnosticsFrameInput<'a> {
     cursor_pressing: bool,
 }
 
-/// 反対手コントローラ先端から前方へ伸ばした光線がパネルに当たる位置を求める。
+/// 光線の起点となる姿勢と、その姿勢に加える起点オフセットを使うかどうか。
+#[derive(Debug, Clone, Copy)]
+struct PointerRay {
+    pose: Mat34,
+    /// コントローラ先端部品の姿勢を取得できず、本体姿勢に設定のオフセットを足して使う
+    apply_offset: bool,
+}
+
+/// 指定した手のコントローラから光線を出す姿勢を選ぶ。
+///
+/// SteamVR のレーザーと同じくコントローラ先端部品（`tip`）の姿勢を優先し、
+/// 取得できない機種では本体姿勢と `pointer_offset_m` を使う。
+fn pointer_ray_pose(tracking: &TrackingSnapshot, hand: HandSide) -> Option<PointerRay> {
+    let (tip, body) = match hand {
+        HandSide::Left => (tracking.left_pointer_pose, tracking.left_pose),
+        HandSide::Right => (tracking.right_pointer_pose, tracking.right_pose),
+    };
+    if let Some(pose) = tip.filter(Mat34::is_finite) {
+        return Some(PointerRay {
+            pose,
+            apply_offset: false,
+        });
+    }
+    body.filter(Mat34::is_finite).map(|pose| PointerRay {
+        pose,
+        apply_offset: true,
+    })
+}
+
+/// 反対手コントローラの先端から前方へ伸ばした光線がパネルに当たる位置を求める。
 fn pointer_hit(
-    touch_pose: &Mat34,
+    ray: &PointerRay,
     panel_world: &Mat34,
     touch: &TouchConfig,
     panel_width_m: f32,
     panel_height_m: f32,
 ) -> Option<PanelRayHit> {
-    let o = touch.pointer_offset_m;
-    let origin = touch_pose.transform_point(Vec3::new(o[0], o[1], o[2]));
-    let dir = touch_pose.forward_neg_z();
+    let o = if ray.apply_offset {
+        touch.pointer_offset_m
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let origin = ray.pose.transform_point(Vec3::new(o[0], o[1], o[2]));
+    let dir = ray.pose.forward_neg_z();
     world_ray_to_panel_hit(panel_world, origin, dir, panel_width_m, panel_height_m)
 }
 
@@ -2019,6 +2053,32 @@ mod tests {
             right_pose: Some(right_pose),
             ..TrackingSnapshot::default()
         }
+    }
+
+    #[test]
+    fn pointer_ray_prefers_controller_tip_and_falls_back_to_body_with_offset() {
+        let (config, panel_world, panel_w, panel_h) = pointer_test_setup();
+        let mut touch = config.touch.sanitized();
+        touch.pointer_offset_m = [0.0, 0.0, -0.05];
+        // 本体はパネルと無関係な場所を向き、先端部品だけがパネル中央を指している
+        let body = Mat34::from_translation(5.0, 5.0, 5.0);
+        let tip = panel_world.mul_mat(&Mat34::from_translation(0.0, 0.0, 0.10));
+        let mut tracking = pointer_tracking(Mat34::identity(), body);
+        tracking.right_pointer_pose = Some(tip);
+
+        let ray = pointer_ray_pose(&tracking, HandSide::Right).expect("tip ray");
+        assert!(!ray.apply_offset);
+        let hit = pointer_hit(&ray, &panel_world, &touch, panel_w, panel_h).expect("hit");
+        assert!((hit.u - 0.5).abs() < 1e-3 && (hit.v - 0.5).abs() < 1e-3);
+        assert!((hit.distance_m - 0.10).abs() < 1e-3);
+
+        // 先端部品を取れない場合は本体姿勢に起点オフセットを足して使う
+        tracking.right_pointer_pose = None;
+        tracking.right_pose = Some(tip);
+        let ray = pointer_ray_pose(&tracking, HandSide::Right).expect("body ray");
+        assert!(ray.apply_offset);
+        let hit = pointer_hit(&ray, &panel_world, &touch, panel_w, panel_h).expect("hit");
+        assert!((hit.distance_m - 0.05).abs() < 1e-3);
     }
 
     #[test]

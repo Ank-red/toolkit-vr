@@ -11,6 +11,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 use serde::Deserialize;
@@ -160,6 +161,49 @@ fn trigger_value_from_state(state: &VrControllerState) -> f32 {
     }
 }
 
+/// OpenVR `RenderModel_ControllerMode_State_t`。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RenderModelControllerModeState {
+    scroll_wheel_visible: u8,
+}
+
+/// OpenVR `RenderModel_ComponentState_t`。
+///
+/// Linux / macOS の OpenVR SDK は 4 バイト境界で詰めて定義しているため合わせる
+/// （全フィールドが 4 バイト境界のため Windows でも同じ配置になる）。
+#[repr(C, packed(4))]
+#[derive(Debug, Clone, Copy, Default)]
+struct RenderModelComponentState {
+    tracking_to_component_render_model: HmdMatrix34,
+    tracking_to_component_local: HmdMatrix34,
+    properties: u32,
+}
+
+/// OpenVR `Texture_t`。
+#[cfg_attr(not(windows), allow(dead_code))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VrTexture {
+    handle: *mut c_void,
+    texture_type: i32,
+    color_space: i32,
+}
+
+/// `ETextureType::TextureType_DirectX`
+#[cfg_attr(not(windows), allow(dead_code))]
+const TEXTURE_TYPE_DIRECTX: i32 = 0;
+/// `EColorSpace::ColorSpace_Auto`（8 bit 色はガンマ空間として扱われる）
+#[cfg_attr(not(windows), allow(dead_code))]
+const COLOR_SPACE_AUTO: i32 = 0;
+
+/// `ETrackedDeviceProperty::Prop_RenderModelName_String`
+const PROP_RENDER_MODEL_NAME_STRING: i32 = 1003;
+/// コントローラ先端部品名 (`k_pch_Controller_Component_Tip`)。
+const COMPONENT_TIP: &std::ffi::CStr = c"tip";
+/// 描画モデル名の最大長（終端 NUL を含む）。
+const RENDER_MODEL_NAME_BUF: usize = 256;
+
 // --- OpenVR 関数ポインタ型 ---
 
 type VrInitInternalFn = unsafe extern "C" fn(pe_error: *mut i32, e_type: i32) -> u32;
@@ -200,6 +244,21 @@ type TriggerHapticPulseFn = unsafe extern "system" fn(
     un_axis_id: u32,
     us_duration_micro_sec: u16,
 );
+type GetStringTrackedDevicePropertyFn = unsafe extern "system" fn(
+    un_device_index: u32,
+    prop: i32,
+    pch_value: *mut c_char,
+    un_buffer_size: u32,
+    p_error: *mut i32,
+) -> u32;
+/// C++ の `bool` 戻り値は 1 バイトとして受け取り、Rust 側で `!= 0` 判定する。
+type GetComponentStateFn = unsafe extern "system" fn(
+    pch_render_model_name: *const c_char,
+    pch_component_name: *const c_char,
+    p_controller_state: *const VrControllerState,
+    p_state: *const RenderModelControllerModeState,
+    p_component_state: *mut RenderModelComponentState,
+) -> u8;
 
 type FindOverlayFn =
     unsafe extern "system" fn(pch_overlay_key: *const c_char, p_overlay_handle: *mut u64) -> i32;
@@ -229,6 +288,8 @@ type ShowOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
 type HideOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
 type SetOverlayInputMethodFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, e_input_method: i32) -> i32;
+type SetOverlayTextureFn =
+    unsafe extern "system" fn(ul_overlay_handle: u64, p_texture: *const VrTexture) -> i32;
 type SetOverlayRawFn = unsafe extern "system" fn(
     ul_overlay_handle: u64,
     pv_buffer: *const c_void,
@@ -251,6 +312,7 @@ struct SystemSlots {
     version: &'static str,
     get_device_to_absolute_tracking_pose: usize,
     get_tracked_device_index_for_controller_role: usize,
+    get_string_tracked_device_property: usize,
     get_controller_state: usize,
     trigger_haptic_pulse: usize,
 }
@@ -270,6 +332,7 @@ struct OverlaySlots {
     show_overlay: usize,
     hide_overlay: usize,
     set_overlay_input_method: usize,
+    set_overlay_texture: usize,
     set_overlay_raw: usize,
 }
 
@@ -278,12 +341,14 @@ struct OverlaySlots {
 /// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
 /// - 12: `GetDeviceToAbsoluteTrackingPose`
 /// - 18: `GetTrackedDeviceIndexForControllerRole`
+/// - 28: `GetStringTrackedDeviceProperty`
 /// - 37: `GetControllerState`
 /// - 39: `TriggerHapticPulse`
 const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_026",
     get_device_to_absolute_tracking_pose: 12,
     get_tracked_device_index_for_controller_role: 18,
+    get_string_tracked_device_property: 28,
     get_controller_state: 37,
     trigger_haptic_pulse: 39,
 };
@@ -293,12 +358,14 @@ const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
 /// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
 /// - 11: `GetDeviceToAbsoluteTrackingPose`
 /// - 17: `GetTrackedDeviceIndexForControllerRole`
+/// - 27: `GetStringTrackedDeviceProperty`
 /// - 33: `GetControllerState`
 /// - 35: `TriggerHapticPulse`
 const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_022",
     get_device_to_absolute_tracking_pose: 11,
     get_tracked_device_index_for_controller_role: 17,
+    get_string_tracked_device_property: 27,
     get_controller_state: 33,
     trigger_haptic_pulse: 35,
 };
@@ -318,6 +385,7 @@ const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
 /// - 43: `ShowOverlay`（`027` からの +2 シフト）
 /// - 44: `HideOverlay`
 /// - 50: `SetOverlayInputMethod`
+/// - 60: `SetOverlayTexture`
 /// - 62: `SetOverlayRaw`
 const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
     version: "FnTable:IVROverlay_028",
@@ -333,6 +401,7 @@ const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
     show_overlay: 43,
     hide_overlay: 44,
     set_overlay_input_method: 50,
+    set_overlay_texture: 60,
     set_overlay_raw: 62,
 };
 
@@ -351,6 +420,7 @@ const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
 /// - 41: `ShowOverlay`
 /// - 42: `HideOverlay`
 /// - 48: `SetOverlayInputMethod`
+/// - 58: `SetOverlayTexture`
 /// - 60: `SetOverlayRaw`
 const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     version: "FnTable:IVROverlay_027",
@@ -366,14 +436,26 @@ const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     show_overlay: 41,
     hide_overlay: 42,
     set_overlay_input_method: 48,
+    set_overlay_texture: 58,
     set_overlay_raw: 60,
 };
+
+/// OpenVR `IVRRenderModels_006` の FnTable バージョン名。
+const RENDER_MODELS_VERSION: &str = "FnTable:IVRRenderModels_006";
+/// `IVRRenderModels_006` の `GetComponentState` スロット番号（`openvr_capi.h` の宣言順で 14）。
+const RENDER_MODELS_GET_COMPONENT_STATE_SLOT: usize = 14;
 
 struct SystemApi {
     get_poses: GetDeviceToAbsoluteTrackingPoseFn,
     get_controller_index: GetTrackedDeviceIndexForControllerRoleFn,
+    get_string_property: GetStringTrackedDevicePropertyFn,
     get_controller_state: GetControllerStateFn,
     trigger_haptic: TriggerHapticPulseFn,
+}
+
+/// コントローラ先端部品の姿勢取得に使う `IVRRenderModels` の関数群。
+struct RenderModelsApi {
+    get_component_state: GetComponentStateFn,
 }
 
 struct OverlayApi {
@@ -389,6 +471,8 @@ struct OverlayApi {
     show: ShowOverlayFn,
     hide: HideOverlayFn,
     set_input_method: SetOverlayInputMethodFn,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    set_texture: SetOverlayTextureFn,
     set_raw: SetOverlayRawFn,
 }
 
@@ -434,14 +518,44 @@ impl Drop for SessionActiveGuard {
     }
 }
 
+/// コントローラ先端部品の相対姿勢を取り直す間隔（描画モデルの読み込み遅れや差し替えに追従する）。
+const TIP_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// デバイス 1 台分のコントローラ先端部品の相対姿勢キャッシュ。
+#[derive(Debug, Clone, Copy, Default)]
+struct TipCacheEntry {
+    /// デバイス基準の先端部品姿勢（取得できなかった場合は `None`）
+    local: Option<Mat34>,
+    /// 最後に取得を試みた時刻
+    checked_at: Option<Instant>,
+}
+
+/// パネル画像を GPU テクスチャで渡すための状態。
+///
+/// Windows では D3D11 テクスチャを `SetOverlayTexture` へ渡し、使えない環境や
+/// ランタイムが受け付けない場合は `SetOverlayRaw` へ切り替える。
+#[derive(Default)]
+struct PanelTextureState {
+    #[cfg(windows)]
+    textures: Option<super::d3d11::D3d11PanelTextures>,
+    /// GPU テクスチャ経路を使わない（初期化や受け渡しに失敗した）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    disabled: bool,
+}
+
 struct OpenVrSession {
     label: String,
     transport: RuntimeTransport,
     system: SystemApi,
     overlay: OverlayApi,
+    render_models: Option<RenderModelsApi>,
     overlay_handle: u64,
     cursor_handle: u64,
     cursor_shown: bool,
+    /// デバイス番号ごとのコントローラ先端部品の相対姿勢キャッシュ
+    tip_cache: [TipCacheEntry; MAX_TRACKED_DEVICES],
+    /// パネル画像を GPU テクスチャで渡すための状態
+    panel_texture: PanelTextureState,
     // 重要: 最後に宣言することで `Drop::drop` による終了処理と `transport`（DLL 解放）が
     // 完了した後に排他フラグを解放する。
     _active_guard: SessionActiveGuard,
@@ -452,6 +566,8 @@ unsafe impl Send for OpenVrSession {}
 
 impl Drop for OpenVrSession {
     fn drop(&mut self) {
+        // ランタイムを終了する前に、パネル用の GPU テクスチャを解放する
+        self.panel_texture = PanelTextureState::default();
         if self.cursor_handle != INVALID_OVERLAY_HANDLE {
             // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
             let _ = unsafe { (self.overlay.destroy_overlay)(self.cursor_handle) };
@@ -562,7 +678,7 @@ impl OverlayBackend for OpenVrBackend {
     }
 
     fn poll_tracking(&mut self) -> Result<TrackingSnapshot, OverlayError> {
-        let Some(sess) = self.session.as_ref() else {
+        let Some(sess) = self.session.as_mut() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
 
@@ -589,6 +705,13 @@ impl OverlayBackend for OpenVrBackend {
             right_controller_index.and_then(|i| extract_valid_pose(&poses, i as usize));
         let left_trigger = left_controller_index.map_or(0.0, |i| read_trigger_value(sess, i));
         let right_trigger = right_controller_index.map_or(0.0, |i| read_trigger_value(sess, i));
+        let now = Instant::now();
+        let left_pointer_pose = left_controller_index
+            .zip(left_pose)
+            .and_then(|(i, pose)| pointer_pose_from_tip(sess, i, &pose, now));
+        let right_pointer_pose = right_controller_index
+            .zip(right_pose)
+            .and_then(|(i, pose)| pointer_pose_from_tip(sess, i, &pose, now));
 
         Ok(TrackingSnapshot {
             hmd,
@@ -598,6 +721,8 @@ impl OverlayBackend for OpenVrBackend {
             right_pose,
             left_trigger,
             right_trigger,
+            left_pointer_pose,
+            right_pointer_pose,
         })
     }
 
@@ -732,7 +857,7 @@ impl OverlayBackend for OpenVrBackend {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), OverlayError> {
-        let Some(sess) = self.session.as_ref() else {
+        let Some(sess) = self.session.as_mut() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
         if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
@@ -743,6 +868,10 @@ impl OverlayBackend for OpenVrBackend {
             return Err(OverlayError::Render(
                 "RGBA バッファ長が寸法と一致しません".into(),
             ));
+        }
+        #[cfg(windows)]
+        if upload_via_gpu_texture(sess, width, height, rgba) {
+            return Ok(());
         }
         // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
         let code = unsafe {
@@ -900,6 +1029,144 @@ fn read_trigger_value(sess: &OpenVrSession, device_index: u32) -> f32 {
         return 0.0;
     }
     trigger_value_from_state(&state)
+}
+
+/// パネル画像を D3D11 テクスチャへ書き込み `SetOverlayTexture` で渡す。
+///
+/// 渡せた場合は `true`。初期化や受け渡しに失敗した場合は以後この経路を使わず `false` を返す
+/// （呼び出し元は `SetOverlayRaw` で送る）。
+#[cfg(windows)]
+fn upload_via_gpu_texture(sess: &mut OpenVrSession, width: u32, height: u32, rgba: &[u8]) -> bool {
+    let state = &mut sess.panel_texture;
+    if state.disabled {
+        return false;
+    }
+    if state.textures.is_none() {
+        match super::d3d11::D3d11PanelTextures::new() {
+            Ok(textures) => state.textures = Some(textures),
+            Err(e) => {
+                eprintln!("[toolkit-vr] GPU テクスチャを使えないため従来方式で表示します: {e}");
+                state.disabled = true;
+                return false;
+            }
+        }
+    }
+    let Some(textures) = state.textures.as_mut() else {
+        return false;
+    };
+    let texture = match textures.write(width, height, rgba) {
+        Ok(texture) => texture,
+        Err(e) => {
+            eprintln!(
+                "[toolkit-vr] GPU テクスチャへの書き込みに失敗したため従来方式で表示します: {e}"
+            );
+            state.textures = None;
+            state.disabled = true;
+            return false;
+        }
+    };
+    let vr_texture = VrTexture {
+        handle: texture,
+        texture_type: TEXTURE_TYPE_DIRECTX,
+        color_space: COLOR_SPACE_AUTO,
+    };
+    // SAFETY: 有効なオーバーレイハンドルと、生存中の D3D11 テクスチャを指す `Texture_t` を渡す。
+    let code = unsafe { (sess.overlay.set_texture)(sess.overlay_handle, &vr_texture) };
+    if code != 0 {
+        eprintln!(
+            "[toolkit-vr] SetOverlayTexture がエラーコード {code} を返したため従来方式で表示します"
+        );
+        state.textures = None;
+        state.disabled = true;
+        return false;
+    }
+    true
+}
+
+/// コントローラ先端部品（指す位置）のワールド姿勢を求める。取得できない場合は `None`。
+fn pointer_pose_from_tip(
+    sess: &mut OpenVrSession,
+    device_index: u32,
+    device_pose: &Mat34,
+    now: Instant,
+) -> Option<Mat34> {
+    let local = controller_tip_local(sess, device_index, now)?;
+    let world = device_pose.mul_mat(&local);
+    world.is_finite().then_some(world)
+}
+
+/// デバイス基準のコントローラ先端部品の姿勢を、キャッシュしつつ取得する。
+fn controller_tip_local(
+    sess: &mut OpenVrSession,
+    device_index: u32,
+    now: Instant,
+) -> Option<Mat34> {
+    let get_component_state = sess.render_models.as_ref()?.get_component_state;
+    let get_string_property = sess.system.get_string_property;
+    let entry = sess.tip_cache.get_mut(device_index as usize)?;
+    if entry
+        .checked_at
+        .is_some_and(|t| now.duration_since(t) < TIP_REFRESH_INTERVAL)
+    {
+        return entry.local;
+    }
+    entry.checked_at = Some(now);
+    entry.local = query_tip_local(get_string_property, get_component_state, device_index);
+    entry.local
+}
+
+fn query_tip_local(
+    get_string_property: GetStringTrackedDevicePropertyFn,
+    get_component_state: GetComponentStateFn,
+    device_index: u32,
+) -> Option<Mat34> {
+    let mut name_buf = [0 as c_char; RENDER_MODEL_NAME_BUF];
+    let mut prop_err = 0_i32;
+    // SAFETY: 有効なデバイス番号と、長さを明示したバッファを渡す。
+    let len = unsafe {
+        get_string_property(
+            device_index,
+            PROP_RENDER_MODEL_NAME_STRING,
+            name_buf.as_mut_ptr(),
+            RENDER_MODEL_NAME_BUF as u32,
+            &mut prop_err,
+        )
+    };
+    if prop_err != 0 || len <= 1 || len as usize > RENDER_MODEL_NAME_BUF {
+        return None;
+    }
+    // 終端 NUL を保証する
+    name_buf[RENDER_MODEL_NAME_BUF - 1] = 0;
+    let controller_state = VrControllerState::default();
+    let mode_state = RenderModelControllerModeState::default();
+    let mut component = RenderModelComponentState::default();
+    // SAFETY: NUL 終端済みの描画モデル名・部品名と、有効な構造体ポインタを渡す。
+    let ok = unsafe {
+        get_component_state(
+            name_buf.as_ptr(),
+            COMPONENT_TIP.as_ptr(),
+            &controller_state,
+            &mode_state,
+            &mut component,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let local = component.tracking_to_component_local;
+    let mat = Mat34 { m: local.m };
+    (mat.is_finite() && has_rotation(&mat)).then_some(mat)
+}
+
+/// 回転部分がすべて 0 の（値が入っていない）行列でないことを確かめる。
+fn has_rotation(mat: &Mat34) -> bool {
+    let sum: f32 = mat
+        .m
+        .iter()
+        .flat_map(|row| row[..3].iter())
+        .map(|v| v.abs())
+        .sum();
+    sum > 0.5
 }
 
 fn apply_default_overlay_flags(sess: &OpenVrSession) {
@@ -1133,6 +1400,16 @@ unsafe fn load_dynamic_library(path: &Path) -> Result<Library, OverlayError> {
     Ok(Library::from(lib))
 }
 
+/// System32 等の安全な検索順序でシステム DLL を読み込む（D3D11 テクスチャ経路用）。
+///
+/// # Safety
+/// 読み込む DLL の初期化処理が実行される。
+#[cfg(target_os = "windows")]
+pub(super) unsafe fn load_system_library(path: &Path) -> Result<Library, OverlayError> {
+    // SAFETY: 呼び出し元の責務をそのまま引き継ぐ。
+    unsafe { load_dynamic_library(path) }
+}
+
 /// 非 Windows 環境では検証済みパスに対して動的ライブラリロードを行う。
 #[cfg(not(target_os = "windows"))]
 unsafe fn load_dynamic_library(path: &Path) -> Result<Library, OverlayError> {
@@ -1148,6 +1425,7 @@ struct OpenVrSessionParts {
     transport: RuntimeTransport,
     system: SystemApi,
     overlay: OverlayApi,
+    render_models: Option<RenderModelsApi>,
 }
 
 /// `openvr_api.dll` または SteamVR の `vrclient_x64.dll` へ動的接続する。
@@ -1178,9 +1456,12 @@ fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayEr
                     transport: parts.transport,
                     system: parts.system,
                     overlay: parts.overlay,
+                    render_models: parts.render_models,
                     overlay_handle: INVALID_OVERLAY_HANDLE,
                     cursor_handle: INVALID_OVERLAY_HANDLE,
                     cursor_shown: false,
+                    tip_cache: [TipCacheEntry::default(); MAX_TRACKED_DEVICES],
+                    panel_texture: PanelTextureState::default(),
                     _active_guard: active_guard,
                 });
             }
@@ -1255,7 +1536,7 @@ fn try_connect_via_openvr_api(
     };
 
     let result = resolve_system_and_overlay(&resolver);
-    let (system, overlay, ver_label) = match result {
+    let (system, overlay, render_models, ver_label) = match result {
         Ok(ok) => ok,
         Err(err) => {
             // SAFETY: 初期化済みセッションを安全に解放してからエラーを返す。
@@ -1272,6 +1553,7 @@ fn try_connect_via_openvr_api(
         },
         system,
         overlay,
+        render_models,
     })
 }
 
@@ -1344,7 +1626,7 @@ fn try_connect_via_vrclient(
     };
 
     let result = resolve_system_and_overlay(&resolver);
-    let (system, overlay, ver_label) = match result {
+    let (system, overlay, render_models, ver_label) = match result {
         Ok(ok) => ok,
         Err(err) => {
             // SAFETY: 初期化済みコアをクリーンアップしてからエラーを返す。
@@ -1362,18 +1644,41 @@ fn try_connect_via_vrclient(
         },
         system,
         overlay,
+        render_models,
     })
 }
 
-fn resolve_system_and_overlay<F>(
-    resolver: &F,
-) -> Result<(SystemApi, OverlayApi, String), OverlayError>
+type ResolvedApis = (SystemApi, OverlayApi, Option<RenderModelsApi>, String);
+
+fn resolve_system_and_overlay<F>(resolver: &F) -> Result<ResolvedApis, OverlayError>
 where
     F: Fn(&str) -> Result<*const *const c_void, i32>,
 {
     let (sys_api, sys_ver) = resolve_system_api(resolver)?;
     let (ov_api, ov_ver) = resolve_overlay_api(resolver)?;
-    Ok((sys_api, ov_api, format!("{sys_ver}/{ov_ver}")))
+    // 先端部品の姿勢は補助情報のため、取得できなくても接続は継続する
+    let render_models = resolve_render_models_api(resolver);
+    Ok((
+        sys_api,
+        ov_api,
+        render_models,
+        format!("{sys_ver}/{ov_ver}"),
+    ))
+}
+
+fn resolve_render_models_api<F>(resolver: &F) -> Option<RenderModelsApi>
+where
+    F: Fn(&str) -> Result<*const *const c_void, i32>,
+{
+    let table = resolver(RENDER_MODELS_VERSION).ok()?;
+    // SAFETY: `IVRRenderModels_006` の FnTable から宣言順のスロット番号で関数ポインタを読む。
+    let get_component_state = unsafe {
+        load_fn_slot::<GetComponentStateFn>(table, RENDER_MODELS_GET_COMPONENT_STATE_SLOT)
+    }
+    .ok()?;
+    Some(RenderModelsApi {
+        get_component_state,
+    })
 }
 
 fn resolve_system_api<F>(resolver: &F) -> Result<(SystemApi, &'static str), OverlayError>
@@ -1395,6 +1700,10 @@ where
                             table,
                             slots.get_tracked_device_index_for_controller_role,
                         )?;
+                    let get_string_property = load_fn_slot::<GetStringTrackedDevicePropertyFn>(
+                        table,
+                        slots.get_string_tracked_device_property,
+                    )?;
                     let get_controller_state =
                         load_fn_slot::<GetControllerStateFn>(table, slots.get_controller_state)?;
                     let trigger_haptic =
@@ -1402,6 +1711,7 @@ where
                     SystemApi {
                         get_poses,
                         get_controller_index,
+                        get_string_property,
                         get_controller_state,
                         trigger_haptic,
                     }
@@ -1456,6 +1766,8 @@ where
                         table,
                         slots.set_overlay_input_method,
                     )?;
+                    let set_texture =
+                        load_fn_slot::<SetOverlayTextureFn>(table, slots.set_overlay_texture)?;
                     let set_raw = load_fn_slot::<SetOverlayRawFn>(table, slots.set_overlay_raw)?;
                     OverlayApi {
                         find_overlay,
@@ -1470,6 +1782,7 @@ where
                         show,
                         hide,
                         set_input_method,
+                        set_texture,
                         set_raw,
                     }
                 };
@@ -1998,6 +2311,28 @@ mod tests {
             OVERLAY_SLOTS_028.set_overlay_raw,
             OVERLAY_SLOTS_027.set_overlay_raw + 2
         );
+        // SetOverlayTexture は ClearOverlayTexture を挟んで SetOverlayRaw の 2 つ手前
+        for slots in [OVERLAY_SLOTS_028, OVERLAY_SLOTS_027] {
+            assert_eq!(slots.set_overlay_texture + 2, slots.set_overlay_raw);
+        }
+    }
+
+    #[test]
+    fn render_model_and_texture_structs_match_openvr_layout() {
+        // RenderModel_ComponentState_t: HmdMatrix34_t x 2 + uint32_t（4 バイト詰め）
+        assert_eq!(std::mem::size_of::<RenderModelComponentState>(), 100);
+        assert_eq!(std::mem::size_of::<RenderModelControllerModeState>(), 1);
+        // Texture_t: void* + enum x 2
+        assert_eq!(std::mem::size_of::<VrTexture>(), 16);
+        // GetStringTrackedDeviceProperty は GetControllerState の手前（IVRSystem_026 で 9、022 で 6）
+        assert_eq!(SYSTEM_SLOTS_026.get_string_tracked_device_property, 28);
+        assert_eq!(SYSTEM_SLOTS_022.get_string_tracked_device_property, 27);
+    }
+
+    #[test]
+    fn rejects_empty_tip_matrix() {
+        assert!(!has_rotation(&Mat34 { m: [[0.0; 4]; 3] }));
+        assert!(has_rotation(&Mat34::identity()));
     }
 
     #[test]
