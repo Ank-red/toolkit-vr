@@ -1,20 +1,22 @@
 # 更新履歴
 
+## [1.0.0-pre.7] - 2026-12-12
+
+### 🐛 修正
+
+- 手首や手の甲に付けたパネルの文字が横倒しになる・手の甲からずれる問題を修正 ([`31fedc3`](https://github.com/Ank-red/toolkit-vr/commit/31fedc3))
+
 ## [1.0.0-pre.6] - 2026-12-08
 
 ### 🐛 修正
 
-- OpenVR プロセスグローバルセッション排他ガード、Windows `LoadLibraryExW` CWD 除外（DLL Hijacking 防止）＆ UNC 拒否、C ABI `TrackedDevicePose` の `u8` 化、`SetOverlayFlag` ベストエフォート化、非手首外部オーバーレイの自動退避除外、およびピア走査スロットリングを統合収録 ([`0b0b147`](https://github.com/Ank-red/toolkit-vr/commit/0b0b147))
+- OpenVRセッション排他・DLLハイジャック防止・C ABI・ピア走査負荷を修正 ([`0b0b147`](https://github.com/Ank-red/toolkit-vr/commit/0b0b147))
 
-## [1.0.0-pre.5] - 2026-12-07
+## [1.0.0-pre.5] - 2026-12-08
 
 ### 🐛 修正
 
-- 非 ASCII 16 進カラー文字列のパニック防止、診断ログパス検証・10MB 超無関係ファイル破壊防止、`NaN`/`±Infinity` 防御、タッチ操作中の自動退避ワープ抑止、ボタン縦オーバーフロー解消・省略記号 `…` 付与、およびワーカースレッド RAII `running` 解除ガードを実装 ([`6fab717`](https://github.com/Ank-red/toolkit-vr/commit/6fab717))
-
-### 🛠️ 変更・改善
-
-- CI を Ubuntu / Windows マトリクス化（`--no-default-features` 検証追加）し、`prime` マージ時の自動プレリリース公開とドキュメント構成（`README/DEVELOPMENT.md`・`README/img/overview.svg`）を整備 ([`6fab717`](https://github.com/Ank-red/toolkit-vr/commit/6fab717))
+- 非ASCIIパニック・診断ログ破壊・NaN防御・UI縦溢れ修正とCI/自動プレリリース整備 ([`6fab717`](https://github.com/Ank-red/toolkit-vr/commit/6fab717))
 
 ## [1.0.0-pre.4] - 2026-12-07
 

@@ -328,29 +328,26 @@ pub fn compute_mount_matrix(
     stack_index: usize,
     panel_height_m: f32,
 ) -> Mat34 {
-    // コントローラローカル座標系: +X 右, +Y 上, -Z 指先前方, +Z 手首〜肘方向
-    // Quest Touch / Index のグリップ傾斜を考慮し、腕時計を覗き込む姿勢で
-    // パネル前面法線 +Z_panel が HMD 側を向き、+Y_panel が自然になる基準姿勢を定義する。
+    // コントローラローカル座標系: +X 右, +Y 上（親指側）, -Z 指先前方, +Z 手首〜肘方向。
+    // 左手で握った場合、手のひら・手首内側は +X、手の甲は -X を向く（右手はその鏡像）。
+    //
+    // 基準姿勢は「腕を体の前へ伸ばし、手首内側（または手の甲）を顔へ向けた姿勢」で
+    // パネル前面法線 +Z_panel が HMD 側、+Y_panel が指先方向（-Z）、
+    // +X_panel が体の中心側を向くように定める。パネルの縦辺が前腕に沿うため、
+    // 縦長パネルが手首の幅方向へはみ出さない。pitch ±15° は前面を体の中心側へ傾ける。
     let (base_pos, pitch, yaw, roll) = match preset {
-        MountPreset::LeftInnerWrist => (Vec3::new(0.040, -0.015, 0.090), -15.0, 90.0, 0.0),
-        MountPreset::LeftForearm => (Vec3::new(0.040, -0.015, 0.220), -15.0, 90.0, 0.0),
-        MountPreset::LeftBackHand => (Vec3::new(0.0, 0.045, 0.080), -75.0, 0.0, 0.0),
-        MountPreset::RightInnerWrist => (Vec3::new(-0.040, -0.015, 0.090), -15.0, -90.0, 0.0),
+        MountPreset::LeftInnerWrist => (Vec3::new(0.040, -0.015, 0.090), 15.0, 90.0, -90.0),
+        MountPreset::LeftForearm => (Vec3::new(0.040, -0.015, 0.220), 15.0, 90.0, -90.0),
+        MountPreset::LeftBackHand => (Vec3::new(-0.045, -0.015, 0.060), -15.0, -90.0, 90.0),
+        MountPreset::RightInnerWrist => (Vec3::new(-0.040, -0.015, 0.090), 15.0, -90.0, 90.0),
     };
 
-    // StackedOffset 時、前腕軸（+Z）に沿って並ぶパネル実寸法＋余白で肘側へ逃がす
+    // StackedOffset 時、前腕軸（+Z）に沿って並ぶパネル縦寸法＋余白で肘側へ逃がす
     let default_h = OverlayConfig::default().width_m * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
     let safe_panel_height_m = sanitize_f32(panel_height_m, default_h, 0.01, 2.0);
-    let panel_width_m = safe_panel_height_m * (PANEL_WIDTH as f32 / PANEL_HEIGHT as f32);
-    let along_forearm_m = match preset {
-        MountPreset::LeftInnerWrist | MountPreset::LeftForearm | MountPreset::RightInnerWrist => {
-            panel_width_m
-        }
-        MountPreset::LeftBackHand => safe_panel_height_m,
-    };
     let clamped_stack_index = stack_index.min(16);
     let stack_shift_z = if clamped_stack_index > 0 {
-        clamped_stack_index as f32 * (along_forearm_m + STACK_MARGIN_M)
+        clamped_stack_index as f32 * (safe_panel_height_m + STACK_MARGIN_M)
     } else {
         0.0
     };
@@ -420,111 +417,95 @@ mod tests {
     #[test]
     fn stacked_mount_shifts_along_forearm_without_overlap() {
         let panel_h = 0.18_f32;
-        let panel_w = panel_h * (PANEL_WIDTH as f32 / PANEL_HEIGHT as f32);
 
-        // 左手首内側: 前腕軸（+Z）に沿う寸法はパネル横幅
-        let m0 = compute_mount_matrix(
+        // どのプリセットも前腕軸（+Z）に沿う寸法はパネル縦幅
+        for preset in [
             MountPreset::LeftInnerWrist,
-            &CustomOffset::default(),
-            0,
-            panel_h,
-        );
-        let m1 = compute_mount_matrix(
-            MountPreset::LeftInnerWrist,
-            &CustomOffset::default(),
-            1,
-            panel_h,
-        );
-        let shift_wrist = m1.position().z - m0.position().z;
-        assert!((shift_wrist - (panel_w + STACK_MARGIN_M)).abs() < 1e-4);
-        assert!(shift_wrist > panel_w);
+            MountPreset::LeftForearm,
+            MountPreset::LeftBackHand,
+            MountPreset::RightInnerWrist,
+        ] {
+            let m0 = compute_mount_matrix(preset, &CustomOffset::default(), 0, panel_h);
+            let m1 = compute_mount_matrix(preset, &CustomOffset::default(), 1, panel_h);
+            let shift = m1.position().z - m0.position().z;
+            assert!(
+                (shift - (panel_h + STACK_MARGIN_M)).abs() < 1e-4,
+                "{preset:?} の積み重ね間隔がパネル縦幅＋余白であること (shift={shift})"
+            );
+            // パネル上軸が前腕軸に沿っているため、縦幅分ずらせば重ならない
+            assert!(m0.up_pos_y().z.abs() > 0.99);
+        }
+    }
 
-        // 左手甲側: 前腕軸（+Z）に沿う寸法はパネル縦幅
-        let b0 = compute_mount_matrix(
-            MountPreset::LeftBackHand,
-            &CustomOffset::default(),
-            0,
-            panel_h,
+    /// 腕を体の前へ伸ばして手元を見る姿勢で、パネルが HMD を向き、
+    /// 文字が横倒しにならない（上軸が指先・右軸が体の右側）ことを確認する。
+    fn assert_readable_from_hmd(label: &str, ctrl: Mat34, preset: MountPreset) {
+        // HMD: (0, 1.6, 0) で -Z 前方を見ている
+        let hmd_pos = Vec3::new(0.0, 1.60, 0.0);
+        let mount = compute_mount_matrix(preset, &CustomOffset::default(), 0, 0.18);
+        let panel = ctrl.mul_mat(&mount);
+        let to_hmd = (hmd_pos - panel.position())
+            .normalized()
+            .expect("non-zero vector");
+        let normal_angle = angle_between_deg(panel.normal_pos_z(), to_hmd);
+        assert!(
+            normal_angle < 50.0,
+            "{label}: 法線が HMD を向き、表示しきい値 55° に余裕があること (angle={normal_angle})"
         );
-        let b1 = compute_mount_matrix(
-            MountPreset::LeftBackHand,
-            &CustomOffset::default(),
-            1,
-            panel_h,
+        assert!(
+            panel.up_pos_y().z < -0.95,
+            "{label}: 上軸が指先（前方 -Z）を向くこと (up={:?})",
+            panel.up_pos_y()
         );
-        let shift_back = b1.position().z - b0.position().z;
-        assert!((shift_back - (panel_h + STACK_MARGIN_M)).abs() < 1e-4);
-        assert!(shift_back > panel_h);
+        assert!(
+            panel.right_pos_x().x > 0.95,
+            "{label}: 右軸が体の右側（+X）を向くこと (right={:?})",
+            panel.right_pos_x()
+        );
     }
 
     #[test]
-    fn watch_look_pose_faces_hmd_with_natural_up_axis() {
-        // HMD: (0, 1.6, 0) で -Z 前方を見ている
-        let hmd_pos = Vec3::new(0.0, 1.60, 0.0);
+    fn forward_arm_pose_faces_hmd_with_upright_text() {
+        // 左手のひらを上へ向けて腕を前へ伸ばす姿勢
+        // （コントローラ +X 手のひら側 → 上、+Y 親指側 → 左、-Z 指先 → 前方）
+        let left_palm_up =
+            Mat34::from_translation_euler_deg(Vec3::new(-0.15, 1.25, -0.35), 0.0, 0.0, 90.0);
+        assert_readable_from_hmd("LeftInnerWrist", left_palm_up, MountPreset::LeftInnerWrist);
+        assert_readable_from_hmd("LeftForearm", left_palm_up, MountPreset::LeftForearm);
 
-        // 左手で腕時計を覗き込む姿勢:
-        // 前腕を胸の前で横にし（指先 -Z が右 +X_world、肘 +Z が左 -X_world、
-        // コントローラ +X が手前 +Z_world 方向＝HMD 側、+Y が上 +Y_world）
-        let left_ctrl =
-            Mat34::from_translation_euler_deg(Vec3::new(0.0, 1.38, -0.35), 0.0, -90.0, 0.0);
-        let mount_left = compute_mount_matrix(
-            MountPreset::LeftInnerWrist,
-            &CustomOffset::default(),
-            0,
-            0.18,
-        );
-        let panel_left = left_ctrl.mul_mat(&mount_left);
-        let to_hmd_left = (hmd_pos - panel_left.position())
-            .normalized()
-            .expect("non-zero vector");
-        let dot_left = panel_left.normal_pos_z().dot(to_hmd_left);
-        assert!(
-            dot_left > 0.85,
-            "LeftInnerWrist 法線が HMD を向くこと (dot={dot_left})"
-        );
-        assert!(
-            panel_left.up_pos_y().y > 0.85,
-            "LeftInnerWrist 上軸が上向きであること (up={:?})",
-            panel_left.up_pos_y()
-        );
-
-        // 右手で腕時計を覗き込む姿勢（指先 -Z が左 -X_world、コントローラ -X が HMD 側）
-        let right_ctrl =
-            Mat34::from_translation_euler_deg(Vec3::new(0.0, 1.38, -0.35), 0.0, 90.0, 0.0);
-        let mount_right = compute_mount_matrix(
+        // 右手のひらを上へ向けて腕を前へ伸ばす姿勢
+        // （コントローラ -X 手のひら側 → 上、+Y 親指側 → 右）
+        let right_palm_up =
+            Mat34::from_translation_euler_deg(Vec3::new(0.15, 1.25, -0.35), 0.0, 0.0, -90.0);
+        assert_readable_from_hmd(
+            "RightInnerWrist",
+            right_palm_up,
             MountPreset::RightInnerWrist,
-            &CustomOffset::default(),
-            0,
-            0.18,
-        );
-        let panel_right = right_ctrl.mul_mat(&mount_right);
-        let to_hmd_right = (hmd_pos - panel_right.position())
-            .normalized()
-            .expect("non-zero vector");
-        let dot_right = panel_right.normal_pos_z().dot(to_hmd_right);
-        assert!(
-            dot_right > 0.85,
-            "RightInnerWrist 法線が HMD を向くこと (dot={dot_right})"
-        );
-        assert!(
-            panel_right.up_pos_y().y > 0.85,
-            "RightInnerWrist 上軸が上向きであること (up={:?})",
-            panel_right.up_pos_y()
         );
 
-        // 左手の甲側を見る姿勢（指先を前方 -Z へ伸ばして手の甲 +Y を上・HMD 側へ向ける）
-        let back_ctrl = Mat34::from_translation(0.0, 1.32, -0.35);
-        let mount_back =
-            compute_mount_matrix(MountPreset::LeftBackHand, &CustomOffset::default(), 0, 0.18);
-        let panel_back = back_ctrl.mul_mat(&mount_back);
-        let to_hmd_back = (hmd_pos - panel_back.position())
-            .normalized()
-            .expect("non-zero vector");
-        let dot_back = panel_back.normal_pos_z().dot(to_hmd_back);
+        // 左手の甲を上へ向けて腕を前へ伸ばす姿勢
+        // （コントローラ -X 手の甲側 → 上、+Y 親指側 → 右）
+        let left_back_up =
+            Mat34::from_translation_euler_deg(Vec3::new(-0.15, 1.25, -0.35), 0.0, 0.0, -90.0);
+        assert_readable_from_hmd("LeftBackHand", left_back_up, MountPreset::LeftBackHand);
+    }
+
+    #[test]
+    fn mount_presets_sit_on_the_expected_side_of_the_hand() {
+        let at = |preset| compute_mount_matrix(preset, &CustomOffset::default(), 0, 0.18);
+        // 左手首内側・左前腕は手のひら側（+X）へ向く
+        assert!(at(MountPreset::LeftInnerWrist).normal_pos_z().x > 0.9);
+        assert!(at(MountPreset::LeftForearm).normal_pos_z().x > 0.9);
         assert!(
-            dot_back > 0.80,
-            "LeftBackHand 法線が HMD を向くこと (dot={dot_back})"
+            at(MountPreset::LeftForearm).position().z
+                > at(MountPreset::LeftInnerWrist).position().z
         );
+        // 左手の甲は手の甲側（-X）に貼り付き、外側を向く
+        let back = at(MountPreset::LeftBackHand);
+        assert!(back.position().x < 0.0);
+        assert!(back.normal_pos_z().x < -0.9);
+        // 右手首内側は右手の手のひら側（-X）へ向く
+        assert!(at(MountPreset::RightInnerWrist).normal_pos_z().x < -0.9);
     }
 
     #[test]
@@ -552,7 +533,7 @@ mod tests {
         assert!((delta.y - expected.y).abs() < 1e-5);
         assert!((delta.z - expected.z).abs() < 1e-5);
 
-        // LeftBackHand（基準 pitch=-75°）に対してさらに pitch=-15°・yaw=20°・roll=10° を加えても
+        // LeftBackHand（基準 yaw=-90°・roll=90°）に対してさらに pitch=-15°・yaw=20°・roll=10° を加えても
         // 直交基底が崩れず（ジンバルロックせず）yaw と roll が独立に効くこと
         let yaw_only = compute_mount_matrix(
             MountPreset::LeftBackHand,
