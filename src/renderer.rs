@@ -20,6 +20,8 @@ use crate::types::{
 pub const PANEL_WIDTH: u32 = 512;
 /// オーバーレイパネル縦解像度 [px]。
 pub const PANEL_HEIGHT: u32 = 640;
+/// カーソル専用オーバーレイ画像の一辺 [px]（パネル画像と同じ縮尺）。
+pub const CURSOR_SPRITE_SIZE: u32 = 40;
 
 /// 下部システムバーの開始 Y 座標 [px]。
 const BOTTOM_BAR_Y: i32 = 564;
@@ -50,9 +52,9 @@ pub struct RenderContext<'a> {
     pub external_conflicts: &'a [String],
     /// 現在ホバー中のターゲット ID。
     pub hovered_id: Option<&'a str>,
-    /// 指先カーソルの UV 座標。
+    /// カーソルの UV 座標。
     pub cursor_uv: Option<(f32, f32)>,
-    /// 指先が押下深度にあるか。
+    /// トリガーを引いているか。
     pub cursor_pressing: bool,
 }
 
@@ -168,7 +170,7 @@ impl PanelRenderer {
         // 5. 下部システムバー（装着プリセット切替 + 外部競合/状態表示）
         self.draw_bottom_bar(&mut canvas, ctx, BOTTOM_BAR_Y, &mut targets);
 
-        // 6. 指先カーソルレティクル（最前面）
+        // 6. カーソルレティクル（最前面）
         if let Some((u, v)) = ctx.cursor_uv {
             draw_cursor_reticle(&mut canvas, u, v, ctx.cursor_pressing);
         }
@@ -181,7 +183,7 @@ impl PanelRenderer {
         }
     }
 
-    /// キャッシュ済みベースパネル RGBA に指先カーソルのみを合成した新しいバッファを返す。
+    /// キャッシュ済みベースパネル RGBA にカーソルのみを合成した新しいバッファを返す。
     ///
     /// ホバーカーソルのみが動いたフレームでテキスト・背景の CPU 再描画を避けるために使用する。
     pub fn compose_with_cursor(
@@ -198,6 +200,15 @@ impl PanelRenderer {
         if let Some((u, v)) = cursor_uv {
             draw_cursor_reticle(&mut canvas, u, v, cursor_pressing);
         }
+        canvas.pixels
+    }
+
+    /// カーソル専用オーバーレイ用に、透明背景へカーソルだけを描いた正方形 RGBA を返す。
+    ///
+    /// 一辺は [`CURSOR_SPRITE_SIZE`] ピクセルで、パネル画像と同じ縮尺で描画する。
+    pub fn render_cursor_sprite(&self, pressing: bool) -> Vec<u8> {
+        let mut canvas = Canvas::new(CURSOR_SPRITE_SIZE, CURSOR_SPRITE_SIZE);
+        draw_cursor_reticle(&mut canvas, 0.5, 0.5, pressing);
         canvas.pixels
     }
 
@@ -404,7 +415,7 @@ impl PanelRenderer {
         count.div_ceil(2) as i32
     }
 
-    /// 物理タッチ対応ボタン群を縦積み描画し、タッチ領域を登録する。
+    /// ボタン群を縦積み描画し、操作領域を登録する。
     fn draw_buttons(
         &self,
         canvas: &mut Canvas,
@@ -601,7 +612,7 @@ impl PanelRenderer {
         } else if let Some(note) = ctx.spec.footer_note.as_deref() {
             note.to_string()
         } else {
-            "物理タッチ待機中".to_string()
+            "指してトリガーで操作".to_string()
         };
         let info_col = if ctx.external_conflicts.is_empty() {
             ColorRgba::rgb(148, 163, 184)
@@ -1326,6 +1337,20 @@ mod tests {
                     idx - 1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cursor_sprite_is_transparent_outside_the_reticle() {
+        let renderer = PanelRenderer::new();
+        for pressing in [false, true] {
+            let sprite = renderer.render_cursor_sprite(pressing);
+            let size = CURSOR_SPRITE_SIZE as usize;
+            assert_eq!(sprite.len(), size * size * 4);
+            // 四隅は透明、中心は不透明
+            assert_eq!(sprite[3], 0);
+            let center = (size / 2 * size + size / 2) * 4;
+            assert!(sprite[center + 3] > 200);
         }
     }
 

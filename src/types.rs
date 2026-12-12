@@ -101,7 +101,7 @@ pub struct StatusBadge {
     pub tone: BadgeTone,
 }
 
-/// 物理タッチボタンの配色スタイル。
+/// パネル上のボタンの配色スタイル。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ButtonStyle {
@@ -118,7 +118,7 @@ pub enum ButtonStyle {
     Danger,
 }
 
-/// パネル上に配置する物理タッチ対応ボタン定義。
+/// パネル上に配置するボタン定義。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayButton {
@@ -358,85 +358,62 @@ impl WatchGestureConfig {
     }
 }
 
-fn default_press_min_depth_m() -> f32 {
-    -0.045
+fn default_ray_max_distance_m() -> f32 {
+    0.60
 }
 
-/// 反対側コントローラ先端による物理タッチ判定パラメータ。
+fn default_pointer_offset_m() -> [f32; 3] {
+    [0.0, 0.0, -0.055]
+}
+
+/// 反対の手のコントローラで手首パネルを指してトリガーで押す操作の判定パラメータ。
+///
+/// 反対側コントローラ先端から前方（ローカル `-Z`）へ伸ばした光線がパネル面に当たった位置へ
+/// カーソルを表示し、トリガーを引いた瞬間にカーソル下のボタンを押下する。
+/// パネルへ近づけたり重ねたりしただけでは押下しない。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TouchConfig {
-    /// ホバー状態に入るパネル前面距離 [m]。
-    pub hover_depth_m: f32,
-    /// 押下イベントを発火するパネル前面距離 [m]。
-    pub press_depth_m: f32,
-    /// 押下判定を許容するパネル裏抜け下限距離 [m]（負値、既定 `-0.045`）。
-    #[serde(default = "default_press_min_depth_m")]
-    pub press_min_depth_m: f32,
-    /// 押下ラッチを解除して再押下可能にする離脱距離 [m]。
-    pub release_depth_m: f32,
+    /// 光線がパネルへ届く最大距離 [m]。これより遠い位置からはカーソルを表示しない。
+    #[serde(default = "default_ray_max_distance_m")]
+    pub ray_max_distance_m: f32,
     /// 連続押下を防ぐデバウンス時間 [ms]。
     pub debounce_ms: u64,
     /// 押下時のコントローラ振動パルス時間 [us]（0 で無効）。
     pub haptic_pulse_us: u16,
-    /// 反対側コントローラ基準の指先ローカルオフセット [m] (X, Y, Z)。
-    pub fingertip_offset_m: [f32; 3],
+    /// 反対側コントローラ基準の光線始点ローカルオフセット [m] (X, Y, Z)。
+    #[serde(default = "default_pointer_offset_m", alias = "fingertipOffsetM")]
+    pub pointer_offset_m: [f32; 3],
 }
 
 impl Default for TouchConfig {
     fn default() -> Self {
         Self {
-            hover_depth_m: 0.045,
-            press_depth_m: 0.012,
-            press_min_depth_m: default_press_min_depth_m(),
-            release_depth_m: 0.025,
+            ray_max_distance_m: default_ray_max_distance_m(),
             debounce_ms: 350,
             haptic_pulse_us: 1800,
-            // コントローラ先端（前方 -Z へ 5.5cm）を仮想指先とする
-            fingertip_offset_m: [0.0, 0.0, -0.055],
+            // コントローラ先端（前方 -Z へ 5.5cm）を光線の始点とする
+            pointer_offset_m: default_pointer_offset_m(),
         }
     }
 }
 
 impl TouchConfig {
-    /// 深度閾値・デバウンス・振動時間・指先オフセットを安全な有限範囲へ補正する。
+    /// 光線距離・デバウンス・振動時間・光線始点オフセットを安全な有限範囲へ補正する。
     pub(crate) fn sanitized(&self) -> Self {
         let d = Self::default();
-        let hover_depth_m = sanitize_f32(self.hover_depth_m, d.hover_depth_m, 0.005, 0.50);
-        let press_depth_m =
-            sanitize_f32(self.press_depth_m, d.press_depth_m, 0.0, 0.30).min(hover_depth_m);
-        let press_min_depth_m =
-            sanitize_f32(self.press_min_depth_m, d.press_min_depth_m, -0.30, 0.0)
-                .min(press_depth_m);
-        let release_depth_m =
-            sanitize_f32(self.release_depth_m, d.release_depth_m, 0.001, 0.50).max(press_depth_m);
+        let offset =
+            |i: usize| sanitize_f32(self.pointer_offset_m[i], d.pointer_offset_m[i], -0.50, 0.50);
         Self {
-            hover_depth_m,
-            press_depth_m,
-            press_min_depth_m,
-            release_depth_m,
+            ray_max_distance_m: sanitize_f32(
+                self.ray_max_distance_m,
+                d.ray_max_distance_m,
+                0.05,
+                3.0,
+            ),
             debounce_ms: self.debounce_ms.min(60_000),
             haptic_pulse_us: self.haptic_pulse_us.min(3_999),
-            fingertip_offset_m: [
-                sanitize_f32(
-                    self.fingertip_offset_m[0],
-                    d.fingertip_offset_m[0],
-                    -0.50,
-                    0.50,
-                ),
-                sanitize_f32(
-                    self.fingertip_offset_m[1],
-                    d.fingertip_offset_m[1],
-                    -0.50,
-                    0.50,
-                ),
-                sanitize_f32(
-                    self.fingertip_offset_m[2],
-                    d.fingertip_offset_m[2],
-                    -0.50,
-                    0.50,
-                ),
-            ],
+            pointer_offset_m: [offset(0), offset(1), offset(2)],
         }
     }
 }
@@ -467,7 +444,7 @@ pub struct OverlayConfig {
     pub custom_offset: CustomOffset,
     /// 腕時計チラ見ジェスチャー設定。
     pub watch_gesture: WatchGestureConfig,
-    /// 物理タッチ判定設定。
+    /// 指してトリガーで押す操作の判定設定。
     pub touch: TouchConfig,
     /// 任意のフォントファイルパス（`.woff2` / `.woff` / `.ttf` / `.otf` / `.ttc`）。
     /// 未指定時は同梱 Noto Sans JP WOFF2 または OS フォントを使用する。
@@ -614,15 +591,18 @@ pub struct OverlayDiagnostics {
     pub right_controller_pose: Option<PoseDiagnostics>,
     /// オーバーレイパネルのワールド姿勢。
     pub panel_world_pose: Option<PoseDiagnostics>,
-    /// 反対手仮想指先のパネルローカル U 座標（左端 `0.0` .. 右端 `1.0`）。
+    /// 反対手コントローラの光線が当たったパネルローカル U 座標（左端 `0.0` .. 右端 `1.0`）。
     pub touch_local_u: Option<f32>,
-    /// 反対手仮想指先のパネルローカル V 座標（上端 `0.0` .. 下端 `1.0`）。
+    /// 反対手コントローラの光線が当たったパネルローカル V 座標（上端 `0.0` .. 下端 `1.0`）。
     pub touch_local_v: Option<f32>,
-    /// 反対手仮想指先のパネル前面法線距離 [m]（前面が正、裏抜けが負）。
-    pub touch_depth_m: Option<f32>,
+    /// 反対手コントローラの光線始点からパネル面までの距離 [m]。
+    pub pointer_distance_m: Option<f32>,
+    /// 反対手コントローラのトリガーを引いているかどうか。
+    #[serde(default)]
+    pub trigger_pressed: bool,
     /// ホバー圏内または押下中によるチラ見ロック状態かどうか。
     pub interaction_locked: bool,
-    /// 現在パネル面に押し込み中かどうか。
+    /// カーソルがパネル上にある状態でトリガーを引いているかどうか。
     pub cursor_pressing: bool,
     /// 現在ホバー中のターゲット ID。
     pub hovered_button_id: Option<String>,
@@ -671,9 +651,14 @@ impl OverlayDiagnostics {
             _ => format!("watch=none(lock={})", self.interaction_locked),
         };
 
-        let touch = match (self.touch_local_u, self.touch_local_v, self.touch_depth_m) {
-            (Some(u), Some(v), Some(depth)) => format!(
-                "touch=(u={u:.3},v={v:.3},depth={depth:.3}m,press={},hover={})",
+        let touch = match (
+            self.touch_local_u,
+            self.touch_local_v,
+            self.pointer_distance_m,
+        ) {
+            (Some(u), Some(v), Some(dist)) => format!(
+                "touch=(u={u:.3},v={v:.3},dist={dist:.3}m,trigger={},press={},hover={})",
+                self.trigger_pressed,
                 self.cursor_pressing,
                 self.hovered_button_id.as_deref().unwrap_or("-")
             ),
@@ -746,7 +731,7 @@ pub struct OverlayRuntimeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum OverlayEvent {
-    /// ホスト定義のボタンが物理タッチされた。
+    /// ホスト定義のボタンが押された。
     ButtonPressed {
         /// 押下されたボタン ID。
         button_id: String,
@@ -822,7 +807,9 @@ mod tests {
         assert!(!parsed.diagnostics_enabled);
         assert!(parsed.diagnostics_log_path.is_none());
         assert!(parsed.font_path.is_none());
-        assert!((parsed.touch.press_min_depth_m - (-0.045)).abs() < 1e-6);
+        // 旧形式の押し込み判定項目は無視し、指先オフセットは光線始点として引き継ぐ
+        assert!((parsed.touch.ray_max_distance_m - 0.60).abs() < 1e-6);
+        assert!((parsed.touch.pointer_offset_m[2] - (-0.055)).abs() < 1e-6);
     }
 
     #[test]
@@ -881,7 +868,8 @@ mod tests {
             panel_world_pose: None,
             touch_local_u: Some(0.5),
             touch_local_v: Some(0.35),
-            touch_depth_m: Some(0.008),
+            pointer_distance_m: Some(0.12),
+            trigger_pressed: true,
             interaction_locked: true,
             cursor_pressing: true,
             hovered_button_id: Some("record".to_string()),
@@ -900,7 +888,10 @@ mod tests {
         assert!(diag.summary.contains("mount=LeftForearm"));
         assert!(diag.summary.contains("evaded=true"));
         assert!(diag.summary.contains("sort=250"));
-        assert!(diag.summary.contains("u=0.500,v=0.350,depth=0.008m"));
+        assert!(
+            diag.summary
+                .contains("u=0.500,v=0.350,dist=0.120m,trigger=true")
+        );
         assert!(
             diag.summary
                 .contains("dist=0.412m,norm=14.5deg,gaze=9.2deg")
@@ -956,13 +947,10 @@ mod tests {
                 max_distance_m: 0.5,
             },
             touch: TouchConfig {
-                hover_depth_m: f32::NAN,
-                press_depth_m: 5.0,
-                press_min_depth_m: f32::NEG_INFINITY,
-                release_depth_m: 0.0,
+                ray_max_distance_m: f32::NAN,
                 debounce_ms: u64::MAX,
                 haptic_pulse_us: u16::MAX,
-                fingertip_offset_m: [f32::NAN, 10.0, f32::NEG_INFINITY],
+                pointer_offset_m: [f32::NAN, 10.0, f32::NEG_INFINITY],
             },
             ..OverlayConfig::default()
         };
@@ -984,11 +972,9 @@ mod tests {
         assert!(wg.max_distance_m > wg.min_distance_m);
 
         let tc = cfg.touch.sanitized();
-        assert!(tc.press_min_depth_m <= tc.press_depth_m);
-        assert!(tc.press_depth_m <= tc.hover_depth_m);
-        assert!(tc.release_depth_m >= tc.press_depth_m);
+        assert!((tc.ray_max_distance_m - 0.60).abs() < 1e-6);
         assert!(tc.debounce_ms <= 60_000);
         assert!(tc.haptic_pulse_us <= 3_999);
-        assert!(tc.fingertip_offset_m.iter().all(|v| v.is_finite()));
+        assert!(tc.pointer_offset_m.iter().all(|v| v.is_finite()));
     }
 }

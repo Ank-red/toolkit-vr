@@ -314,6 +314,73 @@ pub fn world_point_to_panel_local(
     }
 }
 
+/// 光線がパネル面に当たった位置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelRayHit {
+    /// 横方向 UV 座標（左端 = `0.0`, 右端 = `1.0`、パネル外は範囲外の値）。
+    pub u: f32,
+    /// 縦方向 UV 座標（上端 = `0.0`, 下端 = `1.0`、パネル外は範囲外の値）。
+    pub v: f32,
+    /// 光線始点からパネル面までの距離 [m]。
+    pub distance_m: f32,
+}
+
+impl PanelRayHit {
+    /// 全成分が有限値かどうかを返す。
+    pub fn is_finite(self) -> bool {
+        self.u.is_finite() && self.v.is_finite() && self.distance_m.is_finite()
+    }
+
+    /// 当たった位置がパネルの矩形内かどうかを返す。
+    pub fn is_inside_panel(self) -> bool {
+        (0.0..=1.0).contains(&self.u) && (0.0..=1.0).contains(&self.v)
+    }
+
+    /// パネル中心を原点とするローカル平面座標 [m] (X: 右、Y: 上) を返す。
+    pub fn local_xy_m(self, panel_width_m: f32, panel_height_m: f32) -> (f32, f32) {
+        (
+            (self.u - 0.5) * panel_width_m,
+            (0.5 - self.v) * panel_height_m,
+        )
+    }
+}
+
+/// ワールド座標の光線（始点 `origin` から方向 `dir`）がパネル前面に当たる位置を求める。
+///
+/// 光線始点がパネル前面側にあり、光線がパネル面へ向かっている場合のみ `Some` を返す。
+/// パネル裏側からの光線やパネル面と平行な光線は `None` とする。
+pub fn world_ray_to_panel_hit(
+    panel_world: &Mat34,
+    origin_world: Vec3,
+    dir_world: Vec3,
+    panel_width_m: f32,
+    panel_height_m: f32,
+) -> Option<PanelRayHit> {
+    if !panel_world.is_finite() || !origin_world.is_finite() || !dir_world.is_finite() {
+        return None;
+    }
+    let inv = panel_world.inverse_rigid();
+    let o = inv.transform_point(origin_world);
+    let d = inv.transform_dir(dir_world).normalized()?;
+    // 始点がパネル前面側にあり、光線がパネル面へ向かっているときだけ当たりとする
+    if o.z <= 0.0 || d.z >= -1e-3 {
+        return None;
+    }
+    let t = -o.z / d.z;
+    let hit_x = o.x + d.x * t;
+    let hit_y = o.y + d.y * t;
+    let default_w = OverlayConfig::default().width_m;
+    let default_h = default_w * (PANEL_HEIGHT as f32 / PANEL_WIDTH as f32);
+    let safe_w = sanitize_f32(panel_width_m, default_w, 1e-4, 10.0);
+    let safe_h = sanitize_f32(panel_height_m, default_h, 1e-4, 10.0);
+    let hit = PanelRayHit {
+        u: (hit_x / safe_w) + 0.5,
+        v: 0.5 - (hit_y / safe_h),
+        distance_m: t,
+    };
+    hit.is_finite().then_some(hit)
+}
+
 /// 装着プリセット・微調整オフセット・並列スタック番号から
 /// コントローラ基準のオーバーレイ変換行列を算出する。
 ///
@@ -619,5 +686,43 @@ mod tests {
         };
         let mount = compute_mount_matrix(MountPreset::LeftInnerWrist, &bad_custom, 0, f32::NAN);
         assert!(mount.is_finite());
+    }
+    #[test]
+    fn ray_hits_panel_front_and_rejects_back_or_parallel_rays() {
+        // パネル: 原点で +Z（手前）を向く 0.20m x 0.25m
+        let panel = Mat34::identity();
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        // 手前 0.30m から真っ直ぐパネル中心を指す
+        let hit = world_ray_to_panel_hit(&panel, Vec3::new(0.0, 0.0, 0.30), down, 0.20, 0.25)
+            .expect("front hit");
+        assert!((hit.u - 0.5).abs() < 1e-5);
+        assert!((hit.v - 0.5).abs() < 1e-5);
+        assert!((hit.distance_m - 0.30).abs() < 1e-5);
+        assert!(hit.is_inside_panel());
+
+        // 斜め上から右下へ向けて指すと、指した先の位置に当たる
+        let slanted = world_ray_to_panel_hit(
+            &panel,
+            Vec3::new(0.0, 0.10, 0.20),
+            Vec3::new(0.05, -0.10, -0.20),
+            0.20,
+            0.25,
+        )
+        .expect("slanted hit");
+        assert!((slanted.u - 0.75).abs() < 1e-4);
+        assert!((slanted.v - 0.5).abs() < 1e-4);
+
+        // パネル裏側からの光線・パネルから離れる光線・平行な光線は当たらない
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let behind = Vec3::new(0.0, 0.0, -0.10);
+        assert!(world_ray_to_panel_hit(&panel, behind, up, 0.20, 0.25).is_none());
+        let front = Vec3::new(0.0, 0.0, 0.10);
+        assert!(world_ray_to_panel_hit(&panel, front, up, 0.20, 0.25).is_none());
+        let side = Vec3::new(1.0, 0.0, 0.0);
+        assert!(world_ray_to_panel_hit(&panel, front, side, 0.20, 0.25).is_none());
+
+        // 非有限値は当たりにしない
+        let nan = Vec3::new(f32::NAN, 0.0, 0.3);
+        assert!(world_ray_to_panel_hit(&panel, nan, down, 0.20, 0.25).is_none());
     }
 }
