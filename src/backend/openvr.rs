@@ -552,6 +552,8 @@ struct OpenVrSession {
     overlay_handle: u64,
     cursor_handle: u64,
     cursor_shown: bool,
+    info_handle: u64,
+    info_shown: bool,
     /// デバイス番号ごとのコントローラ先端部品の相対姿勢キャッシュ
     tip_cache: [TipCacheEntry; MAX_TRACKED_DEVICES],
     /// パネル画像を GPU テクスチャで渡すための状態
@@ -568,6 +570,11 @@ impl Drop for OpenVrSession {
     fn drop(&mut self) {
         // ランタイムを終了する前に、パネル用の GPU テクスチャを解放する
         self.panel_texture = PanelTextureState::default();
+        if self.info_handle != INVALID_OVERLAY_HANDLE {
+            // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
+            let _ = unsafe { (self.overlay.destroy_overlay)(self.info_handle) };
+            self.info_handle = INVALID_OVERLAY_HANDLE;
+        }
         if self.cursor_handle != INVALID_OVERLAY_HANDLE {
             // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
             let _ = unsafe { (self.overlay.destroy_overlay)(self.cursor_handle) };
@@ -900,29 +907,7 @@ impl OverlayBackend for OpenVrBackend {
         let Some(sess) = self.session.as_mut() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        if sess.cursor_handle != INVALID_OVERLAY_HANDLE {
-            return Ok(true);
-        }
-        let key_c = to_cstring(key)?;
-        let name_c = to_cstring(name)?;
-        let mut handle = INVALID_OVERLAY_HANDLE;
-        // SAFETY: NUL 終端文字列と有効な出力ポインタを渡す。
-        let code =
-            unsafe { (sess.overlay.create_overlay)(key_c.as_ptr(), name_c.as_ptr(), &mut handle) };
-        if code != 0 {
-            return Err(OverlayError::OpenVrOverlay {
-                op: "CreateOverlay",
-                code,
-            });
-        }
-        sess.cursor_handle = handle;
-        sess.cursor_shown = false;
-        // SAFETY: 作成したばかりの有効なハンドルに対し入力方式を設定する。
-        let input_code =
-            unsafe { (sess.overlay.set_input_method)(handle, VR_OVERLAY_INPUT_METHOD_NONE) };
-        check_overlay_err("SetOverlayInputMethod", input_code)?;
-        apply_default_overlay_flags_with(sess.overlay.set_flag, handle);
-        Ok(true)
+        ensure_aux_overlay(sess, AuxOverlay::Cursor, key, name)
     }
 
     fn set_cursor_appearance(
@@ -936,27 +921,15 @@ impl OverlayBackend for OpenVrBackend {
         let Some(sess) = self.session.as_ref() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        let handle = sess.cursor_handle;
-        if handle == INVALID_OVERLAY_HANDLE {
-            return Ok(());
-        }
-        let expected_len = (width as usize) * (height as usize) * 4;
-        if rgba.len() != expected_len {
-            return Err(OverlayError::Render(
-                "RGBA バッファ長が寸法と一致しません".into(),
-            ));
-        }
-        // SAFETY: 有効なオーバーレイハンドルと幅を渡す。
-        let width_code = unsafe { (sess.overlay.set_width)(handle, width_m) };
-        check_overlay_err("SetOverlayWidthInMeters", width_code)?;
-        // SAFETY: 有効なオーバーレイハンドルと優先度を渡す。
-        let sort_code = unsafe { (sess.overlay.set_sort_order)(handle, sort_order) };
-        check_overlay_err("SetOverlaySortOrder", sort_code)?;
-        // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
-        let code = unsafe {
-            (sess.overlay.set_raw)(handle, rgba.as_ptr().cast::<c_void>(), width, height, 4)
-        };
-        check_overlay_err("SetOverlayRaw", code)
+        set_aux_appearance(
+            sess,
+            sess.cursor_handle,
+            width,
+            height,
+            rgba,
+            width_m,
+            sort_order,
+        )
     }
 
     fn set_cursor_pose(
@@ -967,30 +940,47 @@ impl OverlayBackend for OpenVrBackend {
         let Some(sess) = self.session.as_mut() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        let handle = sess.cursor_handle;
-        if handle == INVALID_OVERLAY_HANDLE {
-            return Ok(());
-        }
-        let Some(transform) = transform else {
-            if sess.cursor_shown {
-                // SAFETY: 有効なオーバーレイハンドルを非表示にする。
-                let code = unsafe { (sess.overlay.hide)(handle) };
-                check_overlay_err("HideOverlay", code)?;
-                sess.cursor_shown = false;
-            }
-            return Ok(());
+        set_aux_pose(sess, AuxOverlay::Cursor, device_index, transform)
+    }
+
+    fn ensure_info_overlay(&mut self, key: &str, name: &str) -> Result<bool, OverlayError> {
+        let Some(sess) = self.session.as_mut() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        let mat = HmdMatrix34 { m: transform.m };
-        // SAFETY: 有効なオーバーレイハンドルと `HmdMatrix34` 参照を渡す。
-        let code = unsafe { (sess.overlay.set_transform_relative)(handle, device_index, &mat) };
-        check_overlay_err("SetOverlayTransformTrackedDeviceRelative", code)?;
-        if !sess.cursor_shown {
-            // SAFETY: 有効なオーバーレイハンドルを表示する。
-            let show_code = unsafe { (sess.overlay.show)(handle) };
-            check_overlay_err("ShowOverlay", show_code)?;
-            sess.cursor_shown = true;
-        }
-        Ok(())
+        ensure_aux_overlay(sess, AuxOverlay::Info, key, name)
+    }
+
+    fn set_info_appearance(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        width_m: f32,
+        sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_ref() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        set_aux_appearance(
+            sess,
+            sess.info_handle,
+            width,
+            height,
+            rgba,
+            width_m,
+            sort_order,
+        )
+    }
+
+    fn set_info_pose(
+        &mut self,
+        device_index: u32,
+        transform: Option<&Mat34>,
+    ) -> Result<(), OverlayError> {
+        let Some(sess) = self.session.as_mut() else {
+            return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
+        };
+        set_aux_pose(sess, AuxOverlay::Info, device_index, transform)
     }
 
     fn detect_external_overlays(&mut self, extra_keys: &[String]) -> Vec<String> {
@@ -1017,6 +1007,128 @@ impl OverlayBackend for OpenVrBackend {
         }
         detected
     }
+}
+
+/// パネル以外に重ねて表示する補助オーバーレイの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuxOverlay {
+    /// カーソル
+    Cursor,
+    /// 視界固定時の情報欄
+    Info,
+}
+
+impl AuxOverlay {
+    /// セッションが保持する `(ハンドル, 表示中か)` への可変参照を返す。
+    fn slots(self, sess: &mut OpenVrSession) -> (&mut u64, &mut bool) {
+        match self {
+            Self::Cursor => (&mut sess.cursor_handle, &mut sess.cursor_shown),
+            Self::Info => (&mut sess.info_handle, &mut sess.info_shown),
+        }
+    }
+}
+
+/// 補助オーバーレイを作成する（既に存在する場合は再利用）。
+fn ensure_aux_overlay(
+    sess: &mut OpenVrSession,
+    kind: AuxOverlay,
+    key: &str,
+    name: &str,
+) -> Result<bool, OverlayError> {
+    if *kind.slots(sess).0 != INVALID_OVERLAY_HANDLE {
+        return Ok(true);
+    }
+    let key_c = to_cstring(key)?;
+    let name_c = to_cstring(name)?;
+    let mut handle = INVALID_OVERLAY_HANDLE;
+    // SAFETY: NUL 終端文字列と有効な出力ポインタを渡す。
+    let code =
+        unsafe { (sess.overlay.create_overlay)(key_c.as_ptr(), name_c.as_ptr(), &mut handle) };
+    if code != 0 {
+        return Err(OverlayError::OpenVrOverlay {
+            op: "CreateOverlay",
+            code,
+        });
+    }
+    {
+        let (slot_handle, slot_shown) = kind.slots(sess);
+        *slot_handle = handle;
+        *slot_shown = false;
+    }
+    // SAFETY: 作成したばかりの有効なハンドルに対し入力方式を設定する。
+    let input_code =
+        unsafe { (sess.overlay.set_input_method)(handle, VR_OVERLAY_INPUT_METHOD_NONE) };
+    check_overlay_err("SetOverlayInputMethod", input_code)?;
+    apply_default_overlay_flags_with(sess.overlay.set_flag, handle);
+    Ok(true)
+}
+
+/// 補助オーバーレイの画像・横幅・描画優先度を設定する。ハンドルが無効な場合は何もしない。
+fn set_aux_appearance(
+    sess: &OpenVrSession,
+    handle: u64,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    width_m: f32,
+    sort_order: u32,
+) -> Result<(), OverlayError> {
+    if handle == INVALID_OVERLAY_HANDLE {
+        return Ok(());
+    }
+    let expected_len = (width as usize) * (height as usize) * 4;
+    if rgba.len() != expected_len {
+        return Err(OverlayError::Render(
+            "RGBA バッファ長が寸法と一致しません".into(),
+        ));
+    }
+    // SAFETY: 有効なオーバーレイハンドルと幅を渡す。
+    let width_code = unsafe { (sess.overlay.set_width)(handle, width_m) };
+    check_overlay_err("SetOverlayWidthInMeters", width_code)?;
+    // SAFETY: 有効なオーバーレイハンドルと優先度を渡す。
+    let sort_code = unsafe { (sess.overlay.set_sort_order)(handle, sort_order) };
+    check_overlay_err("SetOverlaySortOrder", sort_code)?;
+    // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
+    let code =
+        unsafe { (sess.overlay.set_raw)(handle, rgba.as_ptr().cast::<c_void>(), width, height, 4) };
+    check_overlay_err("SetOverlayRaw", code)
+}
+
+/// 補助オーバーレイを指定デバイスの相対姿勢へ置いて表示する。`None` で非表示にする。
+fn set_aux_pose(
+    sess: &mut OpenVrSession,
+    kind: AuxOverlay,
+    device_index: u32,
+    transform: Option<&Mat34>,
+) -> Result<(), OverlayError> {
+    let hide_fn = sess.overlay.hide;
+    let show_fn = sess.overlay.show;
+    let set_transform_fn = sess.overlay.set_transform_relative;
+    let (handle_ref, shown) = kind.slots(sess);
+    let handle = *handle_ref;
+    if handle == INVALID_OVERLAY_HANDLE {
+        return Ok(());
+    }
+    let Some(transform) = transform else {
+        if *shown {
+            // SAFETY: 有効なオーバーレイハンドルを非表示にする。
+            let code = unsafe { hide_fn(handle) };
+            check_overlay_err("HideOverlay", code)?;
+            *shown = false;
+        }
+        return Ok(());
+    };
+    let mat = HmdMatrix34 { m: transform.m };
+    // SAFETY: 有効なオーバーレイハンドルと `HmdMatrix34` 参照を渡す。
+    let code = unsafe { set_transform_fn(handle, device_index, &mat) };
+    check_overlay_err("SetOverlayTransformTrackedDeviceRelative", code)?;
+    if !*shown {
+        // SAFETY: 有効なオーバーレイハンドルを表示する。
+        let show_code = unsafe { show_fn(handle) };
+        check_overlay_err("ShowOverlay", show_code)?;
+        *shown = true;
+    }
+    Ok(())
 }
 
 /// 指定コントローラのトリガー押し込み量を読む。取得できない場合は `0.0` を返す。
@@ -1460,6 +1572,8 @@ fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession, OverlayEr
                     overlay_handle: INVALID_OVERLAY_HANDLE,
                     cursor_handle: INVALID_OVERLAY_HANDLE,
                     cursor_shown: false,
+                    info_handle: INVALID_OVERLAY_HANDLE,
+                    info_shown: false,
                     tip_cache: [TipCacheEntry::default(); MAX_TRACKED_DEVICES],
                     panel_texture: PanelTextureState::default(),
                     _active_guard: active_guard,

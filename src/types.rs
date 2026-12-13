@@ -418,6 +418,191 @@ impl TouchConfig {
     }
 }
 
+/// パネルを置く場所の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PanelPlacement {
+    /// 手首に付ける腕時計型（`mount_preset` に従う）。腕を顔へ向けたときに表示する。
+    #[default]
+    Wrist,
+    /// 視界に固定する（頭の動きに追従し、常に視界の同じ位置へ表示する）。
+    /// 置き方は [`HeadLockedConfig`] に従う。
+    HeadLocked,
+}
+
+impl PanelPlacement {
+    /// 日本語の表示ラベル。
+    pub const fn label_ja(self) -> &'static str {
+        match self {
+            Self::Wrist => "手首",
+            Self::HeadLocked => "視界に固定",
+        }
+    }
+}
+
+/// 視界固定時にボタン群を置く側。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenSide {
+    /// 視界の左側。
+    Left,
+    /// 視界の右側。
+    #[default]
+    Right,
+}
+
+impl ScreenSide {
+    /// 反対側を返す。
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// 日本語の表示ラベル。
+    pub const fn label_ja(self) -> &'static str {
+        match self {
+            Self::Left => "左",
+            Self::Right => "右",
+        }
+    }
+}
+
+/// 視界固定時に情報欄（タイトル・ステータスバッジ）を置く位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HudInfoPosition {
+    /// ボタン群の上。
+    #[default]
+    Above,
+    /// ボタン群の下。
+    Below,
+    /// ボタン群と反対側の視界の端。
+    OppositeSide,
+    /// 情報欄を表示しない。
+    Hidden,
+}
+
+impl HudInfoPosition {
+    /// 日本語の表示ラベル。
+    pub const fn label_ja(self) -> &'static str {
+        match self {
+            Self::Above => "ボタンの上",
+            Self::Below => "ボタンの下",
+            Self::OppositeSide => "反対側",
+            Self::Hidden => "表示しない",
+        }
+    }
+}
+
+/// 視界固定時にボタンを指して押す手。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PointerHand {
+    /// 左右どちらの手でも押せる（光線がボタン群に当たっている手で押す）。
+    #[default]
+    Either,
+    /// 左手だけで押す。
+    Left,
+    /// 右手だけで押す。
+    Right,
+}
+
+impl PointerHand {
+    /// 指定した手で押せるかどうかを返す。
+    pub const fn allows(self, hand: HandSide) -> bool {
+        matches!(
+            (self, hand),
+            (Self::Either, _) | (Self::Left, HandSide::Left) | (Self::Right, HandSide::Right)
+        )
+    }
+}
+
+/// 視界固定（[`PanelPlacement::HeadLocked`]）時の置き方と見た目の設定。
+///
+/// 角度は視線の正面を基準とし、ボタン群の中心を置く方向を表す。
+/// `horizontal_angle_deg` は正面から `side` 側へ振る角度、`vertical_angle_deg` は上方向を正とする。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HeadLockedConfig {
+    /// ボタン群を置く側。
+    pub side: ScreenSide,
+    /// 情報欄を置く位置。
+    pub info_position: HudInfoPosition,
+    /// 正面から `side` 側へ振る角度 [deg]（`0..=60`）。
+    pub horizontal_angle_deg: f32,
+    /// 正面からの上下角度 [deg]（上が正、`-45..=45`）。
+    pub vertical_angle_deg: f32,
+    /// 目からパネルまでの距離 [m]（`0.3..=3.0`）。
+    pub distance_m: f32,
+    /// ボタン群の横幅 [m]（高さはアスペクト比 512:640 から自動算出）。
+    pub buttons_width_m: f32,
+    /// 情報欄の横幅 [m]（高さはアスペクト比から自動算出）。
+    pub info_width_m: f32,
+    /// カーソルが合っていないボタンの不透明度（`0.1..=1.0`）。
+    pub idle_alpha: f32,
+    /// 情報欄の不透明度（`0.1..=1.0`）。
+    pub info_alpha: f32,
+    /// ボタンを押せる手。
+    pub pointer_hand: PointerHand,
+    /// 光線がボタン群へ届く最大距離 [m]（`0.3..=3.0`）。
+    pub ray_max_distance_m: f32,
+}
+
+impl Default for HeadLockedConfig {
+    fn default() -> Self {
+        Self {
+            side: ScreenSide::Right,
+            info_position: HudInfoPosition::Above,
+            horizontal_angle_deg: 24.0,
+            vertical_angle_deg: -10.0,
+            distance_m: 0.9,
+            buttons_width_m: 0.20,
+            info_width_m: 0.20,
+            idle_alpha: 0.45,
+            info_alpha: 0.85,
+            pointer_hand: PointerHand::Either,
+            ray_max_distance_m: 2.5,
+        }
+    }
+}
+
+impl HeadLockedConfig {
+    /// 非有限値や極端な値を安全な有限範囲へ補正したコピーを返す。
+    pub(crate) fn sanitized(&self) -> Self {
+        let d = Self::default();
+        Self {
+            side: self.side,
+            info_position: self.info_position,
+            horizontal_angle_deg: sanitize_f32(
+                self.horizontal_angle_deg,
+                d.horizontal_angle_deg,
+                0.0,
+                60.0,
+            ),
+            vertical_angle_deg: sanitize_f32(
+                self.vertical_angle_deg,
+                d.vertical_angle_deg,
+                -45.0,
+                45.0,
+            ),
+            distance_m: sanitize_f32(self.distance_m, d.distance_m, 0.3, 3.0),
+            buttons_width_m: sanitize_f32(self.buttons_width_m, d.buttons_width_m, 0.05, 1.0),
+            info_width_m: sanitize_f32(self.info_width_m, d.info_width_m, 0.05, 1.0),
+            idle_alpha: sanitize_f32(self.idle_alpha, d.idle_alpha, 0.1, 1.0),
+            info_alpha: sanitize_f32(self.info_alpha, d.info_alpha, 0.1, 1.0),
+            pointer_hand: self.pointer_hand,
+            ray_max_distance_m: sanitize_f32(
+                self.ray_max_distance_m,
+                d.ray_max_distance_m,
+                0.3,
+                3.0,
+            ),
+        }
+    }
+}
+
 fn default_auto_evade_external() -> bool {
     true
 }
@@ -469,6 +654,12 @@ pub struct OverlayConfig {
     /// 実機デバッグ診断ログの出力先ファイルパス（任意。`.jsonl` 末尾で JSON Lines 出力）。
     #[serde(default)]
     pub diagnostics_log_path: Option<String>,
+    /// パネルを置く場所（既定は手首）。
+    #[serde(default)]
+    pub placement: PanelPlacement,
+    /// 視界固定時の置き方と見た目の設定（`placement` が `HeadLocked` のときだけ使う）。
+    #[serde(default)]
+    pub head_locked: HeadLockedConfig,
 }
 
 impl Default for OverlayConfig {
@@ -490,6 +681,8 @@ impl Default for OverlayConfig {
             evade_sort_order_boost: default_evade_sort_order_boost(),
             diagnostics_enabled: false,
             diagnostics_log_path: None,
+            placement: PanelPlacement::Wrist,
+            head_locked: HeadLockedConfig::default(),
         }
     }
 }

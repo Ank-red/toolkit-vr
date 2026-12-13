@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::openvr::OpenVrBackend;
 use crate::backend::{
-    OverlayBackend, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
+    HMD_DEVICE_INDEX, OverlayBackend, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
     VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
 };
 use crate::coordinator::{CoordinationSnapshot, PeerCoordinator, now_unix_ms};
@@ -22,14 +22,19 @@ use crate::gesture::{
     TouchTarget, TouchTracker, TouchUpdate, TriggerState, WatchGestureMetrics,
     WatchVisibilityTracker, compute_watch_gesture_metrics, is_hit_in_interaction_zone,
 };
-use crate::math::{Mat34, PanelRayHit, Vec3, compute_mount_matrix, world_ray_to_panel_hit};
+use crate::math::{
+    Mat34, PanelRayHit, Vec3, compute_head_locked_layout, compute_mount_matrix,
+    world_ray_to_panel_hit,
+};
 use crate::renderer::{
-    CURSOR_SPRITE_SIZE, PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderContext, RenderedPanel,
-    TARGET_MODE_TOGGLE, TARGET_MOUNT_CYCLE, TARGET_PEER_PREFIX,
+    CURSOR_SPRITE_SIZE, HUD_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderContext,
+    RenderedPanel, TARGET_MODE_TOGGLE, TARGET_MOUNT_CYCLE, TARGET_PEER_PREFIX, hud_buttons_height,
+    hud_info_height,
 };
 use crate::types::{
-    AppIdentity, CoexistenceMode, HandSide, MountPreset, OverlayConfig, OverlayDiagnostics,
-    OverlayEvent, OverlayRuntimeStatus, PanelSpec, PeerInfo, PoseDiagnostics, TouchConfig,
+    AppIdentity, CoexistenceMode, HandSide, HudInfoPosition, MountPreset, OverlayConfig,
+    OverlayDiagnostics, OverlayEvent, OverlayRuntimeStatus, PanelPlacement, PanelSpec, PeerInfo,
+    PoseDiagnostics, TouchConfig,
 };
 
 /// SteamVR 接続時のフレーム更新間隔（約 60Hz）。
@@ -280,6 +285,13 @@ impl VrOverlayManager {
                         stack_index: 0,
                     },
                     last_error: None,
+                    hud_active: false,
+                    info_overlay_ready: None,
+                    info_dirty: true,
+                    last_info_pose_sent: None,
+                    hud_left_trigger: TriggerState::new(),
+                    hud_right_trigger: TriggerState::new(),
+                    hud_pointer_hand: None,
                 };
                 worker.run(rx);
             })
@@ -299,6 +311,10 @@ impl VrOverlayManager {
         config: &OverlayConfig,
     ) -> Result<Vec<u8>, OverlayError> {
         let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
+        if config.placement == PanelPlacement::HeadLocked {
+            let rendered = render_head_locked_preview(&renderer, spec, config, None);
+            return renderer.encode_png(&rendered);
+        }
         let ctx = RenderContext {
             spec,
             peers: &[],
@@ -354,6 +370,20 @@ struct OverlayWorker<B, F> {
     external_conflicts: Vec<String>,
     last_peer_snapshot: CoordinationSnapshot,
     last_error: Option<String>,
+    /// 前フレームを視界固定で処理したか（手首へ戻したときの後始末に使う）
+    hud_active: bool,
+    /// 情報欄オーバーレイを作成できたか（`None` は未作成）
+    info_overlay_ready: Option<bool>,
+    /// 情報欄の画像を送り直す必要があるか
+    info_dirty: bool,
+    /// 情報欄オーバーレイへ最後に送った HMD 基準姿勢（非表示中は `None`）
+    last_info_pose_sent: Option<Mat34>,
+    /// 視界固定時の左手トリガー状態
+    hud_left_trigger: TriggerState,
+    /// 視界固定時の右手トリガー状態
+    hud_right_trigger: TriggerState,
+    /// 視界固定時に最後にボタン群を指していた手
+    hud_pointer_hand: Option<HandSide>,
 }
 
 impl<B, F> OverlayWorker<B, F>
@@ -362,10 +392,12 @@ where
     F: Fn(OverlayEvent),
 {
     fn run(&mut self, rx: Receiver<WorkerCommand>) {
-        // 初回ピア登録と初期ヒットボックス構築
-        self.last_peer_snapshot = self
-            .coordinator
-            .sync(self.config.mount_preset, now_unix_ms());
+        // 初回ピア登録と初期ヒットボックス構築（視界固定時は手首の取り合いに加わらない）
+        if !self.is_head_locked() {
+            self.last_peer_snapshot = self
+                .coordinator
+                .sync(self.config.mount_preset, now_unix_ms());
+        }
         let initial_base = self.render_base_panel();
         self.last_targets = initial_base.targets.clone();
         self.cached_base_panel = Some(initial_base);
@@ -437,6 +469,7 @@ where
                 if self.spec != spec {
                     self.spec = spec;
                     self.panel_dirty = true;
+                    self.info_dirty = true;
                 }
                 true
             }
@@ -459,6 +492,7 @@ where
                     }
                     self.last_diagnostics_emit = None;
                     self.panel_dirty = true;
+                    self.info_dirty = true;
                     self.overlay_props_dirty = true;
                 }
                 true
@@ -479,14 +513,29 @@ where
                 true
             }
             WorkerCommand::RenderPreview(reply) => {
-                let rendered = self.render_current_panel();
-                self.last_targets = rendered.targets.clone();
-                let res = self.renderer.encode_png(&rendered);
+                let res = if self.is_head_locked() {
+                    let rendered = render_head_locked_preview(
+                        &self.renderer,
+                        &self.spec,
+                        &self.config,
+                        self.last_hovered_id.as_deref(),
+                    );
+                    self.renderer.encode_png(&rendered)
+                } else {
+                    let rendered = self.render_current_panel();
+                    self.last_targets = rendered.targets.clone();
+                    self.renderer.encode_png(&rendered)
+                };
                 let _ = reply.send(res);
                 true
             }
             WorkerCommand::Stop => false,
         }
+    }
+
+    /// 視界固定で表示する設定かどうかを返す。
+    fn is_head_locked(&self) -> bool {
+        self.config.placement == PanelPlacement::HeadLocked
     }
 
     fn effective_mount_state(&self, interaction_locked: bool) -> (MountPreset, bool, u32) {
@@ -562,6 +611,9 @@ where
                                 self.last_conflict_probe = None;
                                 self.last_mount_rel_sent = None;
                                 self.cursor_appearance_sent = None;
+                                self.info_overlay_ready = None;
+                                self.info_dirty = true;
+                                self.last_info_pose_sent = None;
                                 // カーソル専用オーバーレイを作れない場合はパネル画像へ合成して表示する
                                 let cursor_key = format!("{key}.cursor");
                                 let cursor_name = format!("{} cursor", self.identity.display_name);
@@ -584,17 +636,19 @@ where
 
             if !self.backend.is_connected() {
                 self.last_interaction_locked = false;
-                let prev_peers = self.last_peer_snapshot.peers.clone();
-                let prev_active = self.last_peer_snapshot.active_app_id.clone();
-                let peer_snap = self
-                    .coordinator
-                    .sync(self.config.mount_preset, now_unix_ms());
-                if peers_differ_visibly(&peer_snap.peers, &prev_peers)
-                    || peer_snap.active_app_id != prev_active
-                {
-                    self.panel_dirty = true;
+                if !self.is_head_locked() {
+                    let prev_peers = self.last_peer_snapshot.peers.clone();
+                    let prev_active = self.last_peer_snapshot.active_app_id.clone();
+                    let peer_snap = self
+                        .coordinator
+                        .sync(self.config.mount_preset, now_unix_ms());
+                    if peers_differ_visibly(&peer_snap.peers, &prev_peers)
+                        || peer_snap.active_app_id != prev_active
+                    {
+                        self.panel_dirty = true;
+                    }
+                    self.last_peer_snapshot = peer_snap;
                 }
-                self.last_peer_snapshot = peer_snap;
 
                 let (effective_preset, auto_evaded, effective_sort_order) =
                     self.effective_mount_state(false);
@@ -669,6 +723,15 @@ where
             }
         }
 
+        // 視界固定の場合は専用の処理へ分岐する
+        if self.is_head_locked() {
+            self.step_head_locked_frame(now, &tracking);
+            return;
+        }
+        if self.hud_active {
+            self.leave_head_locked();
+        }
+
         let safe_width_m = self.config.sanitized_width_m();
         let safe_alpha = self.config.sanitized_alpha();
         let safe_touch = self.config.touch.sanitized();
@@ -735,40 +798,8 @@ where
 
         // 6. オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲・OpenVR フラグ）の反映
         // 失敗時はエラーを記録し、全項目成功するまで次フレームで自動リトライする。
-        if self.overlay_props_dirty {
-            let props_res = self
-                .backend
-                .set_overlay_width_meters(safe_width_m)
-                .and_then(|()| self.backend.set_overlay_alpha(safe_alpha))
-                .and_then(|()| self.backend.set_overlay_sort_order(effective_sort_order))
-                .and_then(|()| self.backend.set_overlay_input_method_none())
-                .and_then(|()| self.backend.set_overlay_texture_bounds(0.0, 0.0, 1.0, 1.0))
-                .and_then(|()| {
-                    self.backend
-                        .set_overlay_flag(VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32, true)
-                })
-                .and_then(|()| {
-                    self.backend
-                        .set_overlay_flag(VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true)
-                });
-            match props_res {
-                Ok(()) => {
-                    self.overlay_props_dirty = false;
-                    self.last_applied_sort_order = Some(effective_sort_order);
-                }
-                Err(e) => {
-                    frame_error = Some(e.to_string());
-                }
-            }
-        } else if self.last_applied_sort_order != Some(effective_sort_order) {
-            match self.backend.set_overlay_sort_order(effective_sort_order) {
-                Ok(()) => {
-                    self.last_applied_sort_order = Some(effective_sort_order);
-                }
-                Err(e) => {
-                    frame_error = Some(e.to_string());
-                }
-            }
+        if let Some(e) = self.apply_overlay_props(safe_width_m, safe_alpha, effective_sort_order) {
+            frame_error = Some(e);
         }
 
         let mount_hand = effective_mount_preset.hand_side();
@@ -913,7 +944,118 @@ where
         let (final_effective_preset, final_auto_evaded, final_sort_order) =
             self.effective_mount_state(self.last_interaction_locked);
 
-        // 7. 視覚変化があればベースキャッシュ＋カーソル合成で再描画・転送
+        // 7. 視覚変化があればベースキャッシュ＋カーソル合成で再描画・転送し、
+        // 8. カーソル専用オーバーレイの見た目・位置・表示状態を反映する
+        let cursor_device = mount_idx.filter(|_| mount_pose.is_some());
+        if let Some(e) = self.present_panel(
+            now,
+            &touch_update,
+            visible_now,
+            cursor_device,
+            &mount_rel,
+            safe_width_m,
+            panel_height_m,
+            final_sort_order,
+        ) && frame_error.is_none()
+        {
+            frame_error = Some(e);
+        }
+
+        // 9. 可視フラグが変わった場合のみ ShowOverlay / HideOverlay を発行
+        if self.last_visible_sent != Some(visible_now) {
+            if let Err(e) = self.backend.set_overlay_visible(visible_now) {
+                if frame_error.is_none() {
+                    frame_error = Some(e.to_string());
+                }
+            } else {
+                self.last_visible_sent = Some(visible_now);
+            }
+        }
+
+        // 10. 実機デバッグ診断モードの更新とログ出力
+        if let Some(diag_err) = self.update_diagnostics(
+            now,
+            DiagnosticsFrameInput {
+                visible: visible_now,
+                effective_mount_preset: final_effective_preset,
+                auto_evaded: final_auto_evaded,
+                effective_sort_order: final_sort_order,
+                tracking: Some(&tracking),
+                panel_world: diag_panel_world,
+                touch_hit: diag_touch_hit,
+                watch_metrics: diag_watch_metrics,
+                interaction_locked: diag_interaction_locked,
+                trigger_pressed,
+                cursor_pressing: touch_update.cursor_pressing,
+            },
+        ) && frame_error.is_none()
+        {
+            frame_error = Some(diag_err);
+        }
+
+        self.last_error = frame_error;
+        self.sync_status_snapshot(visible_now, final_effective_preset, final_auto_evaded);
+    }
+
+    /// オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲・OpenVR フラグ）を反映する。
+    ///
+    /// 失敗時はエラー文を返し、全項目成功するまで次フレームで自動リトライする。
+    fn apply_overlay_props(&mut self, width_m: f32, alpha: f32, sort_order: u32) -> Option<String> {
+        if self.overlay_props_dirty {
+            let props_res = self
+                .backend
+                .set_overlay_width_meters(width_m)
+                .and_then(|()| self.backend.set_overlay_alpha(alpha))
+                .and_then(|()| self.backend.set_overlay_sort_order(sort_order))
+                .and_then(|()| self.backend.set_overlay_input_method_none())
+                .and_then(|()| self.backend.set_overlay_texture_bounds(0.0, 0.0, 1.0, 1.0))
+                .and_then(|()| {
+                    self.backend
+                        .set_overlay_flag(VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32, true)
+                })
+                .and_then(|()| {
+                    self.backend
+                        .set_overlay_flag(VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true)
+                });
+            match props_res {
+                Ok(()) => {
+                    self.overlay_props_dirty = false;
+                    self.last_applied_sort_order = Some(sort_order);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        } else if self.last_applied_sort_order != Some(sort_order) {
+            match self.backend.set_overlay_sort_order(sort_order) {
+                Ok(()) => {
+                    self.last_applied_sort_order = Some(sort_order);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// 視覚変化があればベースキャッシュ＋カーソル合成で再描画・転送し、
+    /// カーソル専用オーバーレイの見た目・位置・表示状態を反映する。
+    ///
+    /// `cursor_device` / `panel_rel` はパネルを置いているデバイス番号とその相対姿勢。
+    /// 失敗した場合は最初のエラー文を返す。
+    #[allow(clippy::too_many_arguments)]
+    fn present_panel(
+        &mut self,
+        now: Instant,
+        touch_update: &TouchUpdate,
+        visible_now: bool,
+        cursor_device: Option<u32>,
+        panel_rel: &Mat34,
+        panel_width_m: f32,
+        panel_height_m: f32,
+        sort_order: u32,
+    ) -> Option<String> {
+        let mut frame_error: Option<String> = None;
         let hover_changed = self.last_hovered_id != touch_update.hovered_id;
         let press_changed = self.last_cursor_pressing != touch_update.cursor_pressing;
         let cursor_presence_changed =
@@ -985,25 +1127,164 @@ where
             }
         }
 
-        // 8. カーソル専用オーバーレイの見た目・位置・表示状態の反映
+        // カーソル専用オーバーレイの見た目・位置・表示状態の反映
         if self.cursor_overlay_ready {
             let cursor_uv = touch_update.cursor_uv.filter(|_| visible_now);
-            let cursor_device = mount_idx.filter(|_| mount_pose.is_some());
             if let Err(e) = self.sync_cursor_overlay(
                 cursor_uv,
                 touch_update.cursor_pressing,
                 cursor_device,
-                &mount_rel,
-                safe_width_m,
+                panel_rel,
+                panel_width_m,
                 panel_height_m,
-                final_sort_order,
+                sort_order,
             ) && frame_error.is_none()
             {
                 frame_error = Some(e.to_string());
             }
         }
 
-        // 9. 可視フラグが変わった場合のみ ShowOverlay / HideOverlay を発行
+        frame_error
+    }
+
+    /// 視界固定（HMD 基準）でパネルを置く 1 フレーム分の処理。
+    ///
+    /// 手首の取り合い（ピア調停・外部オーバーレイ退避・チラ見判定）には加わらず、常に表示する。
+    /// ボタン群は設定で許可した手のうち光線が当たっている手で指し、その手のトリガーで押す。
+    fn step_head_locked_frame(&mut self, now: Instant, tracking: &TrackingSnapshot) {
+        if !self.hud_active {
+            self.enter_head_locked();
+        }
+        let mut frame_error: Option<String> = None;
+
+        let hud = self.config.head_locked.sanitized();
+        let sort_order = self.config.sort_order;
+        let buttons_width_m = hud.buttons_width_m;
+        let buttons_height_m =
+            buttons_width_m * (hud_buttons_height(&self.spec) as f32 / HUD_WIDTH as f32);
+        let info_height_m =
+            hud.info_width_m * (hud_info_height(&self.spec) as f32 / HUD_WIDTH as f32);
+        let layout = compute_head_locked_layout(&hud, buttons_height_m, info_height_m);
+
+        if let Some(e) = self.apply_overlay_props(buttons_width_m, 1.0, sort_order) {
+            frame_error = Some(e);
+        }
+
+        // ボタン群の置き場所が変わったとき（および再接続直後）だけ相対姿勢を送り直す
+        if self.last_mount_rel_sent != Some((HMD_DEVICE_INDEX, layout.buttons)) {
+            match self
+                .backend
+                .set_overlay_transform_relative(HMD_DEVICE_INDEX, &layout.buttons)
+            {
+                Ok(()) => self.last_mount_rel_sent = Some((HMD_DEVICE_INDEX, layout.buttons)),
+                Err(e) => {
+                    if frame_error.is_none() {
+                        frame_error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        // 光線の当たり判定は、HMD の現在姿勢からボタン群のワールド姿勢を求めて行う
+        let panel_world = tracking
+            .hmd
+            .filter(Mat34::is_finite)
+            .map(|hmd| hmd.mul_mat(&layout.buttons))
+            .filter(Mat34::is_finite);
+        let mut touch = self.config.touch.sanitized();
+        touch.ray_max_distance_m = hud.ray_max_distance_m;
+
+        let left_pressed = if tracking.left_pose.is_some_and(|p| p.is_finite()) {
+            self.hud_left_trigger.update(tracking.left_trigger)
+        } else {
+            self.hud_left_trigger.reset();
+            false
+        };
+        let right_pressed = if tracking.right_pose.is_some_and(|p| p.is_finite()) {
+            self.hud_right_trigger.update(tracking.right_trigger)
+        } else {
+            self.hud_right_trigger.reset();
+            false
+        };
+
+        let hit_for = |hand: HandSide| -> Option<PanelRayHit> {
+            if !hud.pointer_hand.allows(hand) {
+                return None;
+            }
+            let pw = panel_world?;
+            let ray = pointer_ray_pose(tracking, hand)?;
+            pointer_hit(&ray, &pw, &touch, buttons_width_m, buttons_height_m)
+                .filter(|hit| is_hit_in_interaction_zone(*hit, &touch))
+        };
+        let left_hit = hit_for(HandSide::Left);
+        let right_hit = hit_for(HandSide::Right);
+
+        // 両手とも当たっている場合は直前に指していた手を優先する
+        let pointing_hand = match (left_hit, right_hit) {
+            (Some(_), Some(_)) => Some(self.hud_pointer_hand.unwrap_or(HandSide::Right)),
+            (Some(_), None) => Some(HandSide::Left),
+            (None, Some(_)) => Some(HandSide::Right),
+            (None, None) => None,
+        };
+        if pointing_hand.is_some() {
+            self.hud_pointer_hand = pointing_hand;
+        }
+        let hit = match pointing_hand {
+            Some(HandSide::Left) => left_hit,
+            Some(HandSide::Right) => right_hit,
+            None => None,
+        };
+        let trigger_hand = pointing_hand.or(self.hud_pointer_hand);
+        let trigger_pressed = match trigger_hand {
+            Some(HandSide::Left) => left_pressed,
+            Some(HandSide::Right) => right_pressed,
+            None => false,
+        };
+
+        let visible_now = true;
+        let touch_update = self.touch.update(
+            hit,
+            trigger_pressed,
+            &self.last_targets,
+            &touch,
+            visible_now,
+            now,
+        );
+
+        if let Some(triggered_id) = touch_update.triggered_id.as_deref() {
+            let haptic_device = match trigger_hand {
+                Some(HandSide::Left) => tracking.left_controller_index,
+                Some(HandSide::Right) => tracking.right_controller_index,
+                None => None,
+            };
+            if let Some(idx) = haptic_device {
+                self.backend
+                    .trigger_haptic_pulse(idx, touch.haptic_pulse_us);
+            }
+            self.handle_touch_trigger(triggered_id);
+            self.urgent_upload = true;
+        }
+
+        if let Some(e) = self.present_panel(
+            now,
+            &touch_update,
+            visible_now,
+            Some(HMD_DEVICE_INDEX),
+            &layout.buttons,
+            buttons_width_m,
+            buttons_height_m,
+            sort_order,
+        ) && frame_error.is_none()
+        {
+            frame_error = Some(e);
+        }
+
+        if let Some(e) = self.sync_info_overlay(layout.info, hud.info_width_m, hud.info_alpha)
+            && frame_error.is_none()
+        {
+            frame_error = Some(e);
+        }
+
         if self.last_visible_sent != Some(visible_now) {
             if let Err(e) = self.backend.set_overlay_visible(visible_now) {
                 if frame_error.is_none() {
@@ -1014,19 +1295,19 @@ where
             }
         }
 
-        // 10. 実機デバッグ診断モードの更新とログ出力
+        self.last_interaction_locked = false;
         if let Some(diag_err) = self.update_diagnostics(
             now,
             DiagnosticsFrameInput {
                 visible: visible_now,
-                effective_mount_preset: final_effective_preset,
-                auto_evaded: final_auto_evaded,
-                effective_sort_order: final_sort_order,
-                tracking: Some(&tracking),
-                panel_world: diag_panel_world,
-                touch_hit: diag_touch_hit,
-                watch_metrics: diag_watch_metrics,
-                interaction_locked: diag_interaction_locked,
+                effective_mount_preset: self.config.mount_preset,
+                auto_evaded: false,
+                effective_sort_order: sort_order,
+                tracking: Some(tracking),
+                panel_world,
+                touch_hit: hit,
+                watch_metrics: None,
+                interaction_locked: hit.is_some(),
                 trigger_pressed,
                 cursor_pressing: touch_update.cursor_pressing,
             },
@@ -1036,7 +1317,108 @@ where
         }
 
         self.last_error = frame_error;
-        self.sync_status_snapshot(visible_now, final_effective_preset, final_auto_evaded);
+        self.sync_status_snapshot(visible_now, self.config.mount_preset, false);
+    }
+
+    /// 視界固定へ切り替えたときの初期化。手首の取り合い（ピア登録）から抜ける。
+    fn enter_head_locked(&mut self) {
+        self.coordinator.cleanup();
+        self.last_peer_snapshot = CoordinationSnapshot {
+            peers: Vec::new(),
+            active_app_id: None,
+            is_active: true,
+            stack_index: 0,
+        };
+        self.visibility.reset();
+        self.touch = TouchTracker::new();
+        self.trigger.reset();
+        self.hud_left_trigger.reset();
+        self.hud_right_trigger.reset();
+        self.hud_pointer_hand = None;
+        self.last_interaction_locked = false;
+        self.last_auto_evaded = false;
+        self.last_effective_mount_preset = self.config.mount_preset;
+        self.last_mount_rel_sent = None;
+        self.overlay_props_dirty = true;
+        self.panel_dirty = true;
+        self.info_dirty = true;
+        self.hud_active = true;
+    }
+
+    /// 視界固定から手首へ戻したときの後始末。情報欄を隠し、手首用の設定を送り直させる。
+    fn leave_head_locked(&mut self) {
+        if self.last_info_pose_sent.is_some() {
+            match self.backend.set_info_pose(HMD_DEVICE_INDEX, None) {
+                Ok(()) => self.last_info_pose_sent = None,
+                Err(e) => self.last_error = Some(e.to_string()),
+            }
+        }
+        self.touch = TouchTracker::new();
+        self.hud_left_trigger.reset();
+        self.hud_right_trigger.reset();
+        self.hud_pointer_hand = None;
+        self.last_mount_rel_sent = None;
+        self.overlay_props_dirty = true;
+        self.panel_dirty = true;
+        self.hud_active = false;
+    }
+
+    /// 視界固定時の情報欄オーバーレイを作成し、画像と HMD 基準姿勢を反映する。
+    ///
+    /// `rel` が `None`（情報欄を表示しない設定）の場合は非表示にする。
+    fn sync_info_overlay(
+        &mut self,
+        rel: Option<Mat34>,
+        width_m: f32,
+        alpha: f32,
+    ) -> Option<String> {
+        let mut error = None;
+        if self.info_overlay_ready.is_none() {
+            let key = format!("toolkit-vr.{}.info", self.identity.app_id);
+            let name = format!("{} info", self.identity.display_name);
+            let ready = match self.backend.ensure_info_overlay(&key, &name) {
+                Ok(ready) => ready,
+                Err(e) => {
+                    error = Some(e.to_string());
+                    false
+                }
+            };
+            self.info_overlay_ready = Some(ready);
+        }
+        if self.info_overlay_ready != Some(true) {
+            return error;
+        }
+
+        let Some(rel) = rel else {
+            if self.last_info_pose_sent.is_some() {
+                match self.backend.set_info_pose(HMD_DEVICE_INDEX, None) {
+                    Ok(()) => self.last_info_pose_sent = None,
+                    Err(e) => return Some(e.to_string()),
+                }
+            }
+            return error;
+        };
+
+        if self.info_dirty {
+            let info = self.renderer.render_hud_info(&self.spec, alpha);
+            match self.backend.set_info_appearance(
+                info.width,
+                info.height,
+                &info.rgba,
+                width_m,
+                self.config.sort_order,
+            ) {
+                Ok(()) => self.info_dirty = false,
+                Err(e) => return Some(e.to_string()),
+            }
+        }
+        if self.last_info_pose_sent != Some(rel) {
+            match self.backend.set_info_pose(HMD_DEVICE_INDEX, Some(&rel)) {
+                Ok(()) => self.last_info_pose_sent = Some(rel),
+                Err(e) => return Some(e.to_string()),
+            }
+        }
+        error
     }
 
     /// カーソル専用オーバーレイの見た目（押下中の色・描画順・大きさ）と位置を反映する。
@@ -1121,6 +1503,14 @@ where
 
     /// カーソルを除いた静的部分（背景・タブ・バッジ・ボタン・フッター）を描画する。
     fn render_base_panel(&self) -> RenderedPanel {
+        if self.is_head_locked() {
+            let hud = self.config.head_locked.sanitized();
+            return self.renderer.render_hud_buttons(
+                &self.spec,
+                self.last_hovered_id.as_deref(),
+                hud.idle_alpha,
+            );
+        }
         let (effective_preset, _, _) = self.effective_mount_state(self.last_interaction_locked);
         let ctx = RenderContext {
             spec: &self.spec,
@@ -1269,6 +1659,20 @@ where
         self.last_status = next.clone();
         (self.on_event)(OverlayEvent::StatusChanged(next));
     }
+}
+
+/// 視界固定時のボタン群と情報欄を、設定した位置関係どおりに並べたプレビュー画像を描く。
+fn render_head_locked_preview(
+    renderer: &PanelRenderer,
+    spec: &PanelSpec,
+    config: &OverlayConfig,
+    hovered_id: Option<&str>,
+) -> RenderedPanel {
+    let hud = config.head_locked.sanitized();
+    let buttons = renderer.render_hud_buttons(spec, hovered_id, hud.idle_alpha);
+    let info = (hud.info_position != HudInfoPosition::Hidden)
+        .then(|| renderer.render_hud_info(spec, hud.info_alpha));
+    renderer.compose_hud_preview(&buttons, info.as_ref(), hud.side, hud.info_position)
 }
 
 struct DiagnosticsFrameInput<'a> {
@@ -1671,6 +2075,12 @@ mod tests {
         haptic_calls: u32,
         cursor_appearance_calls: u32,
         cursor_visible: bool,
+        last_transform_device: Option<u32>,
+        haptic_devices: Vec<u32>,
+        info_supported: bool,
+        info_appearance_calls: u32,
+        info_pose: Option<Mat34>,
+        last_alpha: Option<f32>,
     }
 
     impl MockBackend {
@@ -1689,6 +2099,12 @@ mod tests {
                 haptic_calls: 0,
                 cursor_appearance_calls: 0,
                 cursor_visible: false,
+                last_transform_device: None,
+                haptic_devices: Vec::new(),
+                info_supported: true,
+                info_appearance_calls: 0,
+                info_pose: None,
+                last_alpha: None,
             }
         }
     }
@@ -1721,10 +2137,11 @@ mod tests {
 
         fn set_overlay_transform_relative(
             &mut self,
-            _device_index: u32,
+            device_index: u32,
             transform: &Mat34,
         ) -> Result<(), OverlayError> {
             self.last_transform = Some(*transform);
+            self.last_transform_device = Some(device_index);
             self.transform_calls += 1;
             Ok(())
         }
@@ -1741,7 +2158,8 @@ mod tests {
             Ok(())
         }
 
-        fn set_overlay_alpha(&mut self, _alpha: f32) -> Result<(), OverlayError> {
+        fn set_overlay_alpha(&mut self, alpha: f32) -> Result<(), OverlayError> {
+            self.last_alpha = Some(alpha);
             Ok(())
         }
 
@@ -1769,8 +2187,34 @@ mod tests {
             Ok(())
         }
 
-        fn trigger_haptic_pulse(&mut self, _device_index: u32, _duration_us: u16) {
+        fn trigger_haptic_pulse(&mut self, device_index: u32, _duration_us: u16) {
             self.haptic_calls += 1;
+            self.haptic_devices.push(device_index);
+        }
+
+        fn ensure_info_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
+            Ok(self.info_supported)
+        }
+
+        fn set_info_appearance(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _rgba: &[u8],
+            _width_m: f32,
+            _sort_order: u32,
+        ) -> Result<(), OverlayError> {
+            self.info_appearance_calls += 1;
+            Ok(())
+        }
+
+        fn set_info_pose(
+            &mut self,
+            _device_index: u32,
+            transform: Option<&Mat34>,
+        ) -> Result<(), OverlayError> {
+            self.info_pose = transform.copied();
+            Ok(())
         }
 
         fn set_cursor_appearance(
@@ -1901,6 +2345,13 @@ mod tests {
                 stack_index: 0,
             },
             last_error: None,
+            hud_active: false,
+            info_overlay_ready: None,
+            info_dirty: true,
+            last_info_pose_sent: None,
+            hud_left_trigger: TriggerState::new(),
+            hud_right_trigger: TriggerState::new(),
+            hud_pointer_hand: None,
         };
         let base = worker.render_base_panel();
         worker.last_targets = base.targets.clone();
@@ -2053,6 +2504,205 @@ mod tests {
             right_pose: Some(right_pose),
             ..TrackingSnapshot::default()
         }
+    }
+
+    fn head_locked_config(info_position: HudInfoPosition) -> OverlayConfig {
+        let mut config = OverlayConfig {
+            placement: PanelPlacement::HeadLocked,
+            ..OverlayConfig::default()
+        };
+        config.head_locked.info_position = info_position;
+        config.touch.pointer_offset_m = [0.0, 0.0, 0.0];
+        config
+    }
+
+    /// 視界固定時のボタン群（ボタン 1 個）のワールド姿勢と縦横寸法を返す。
+    fn head_locked_panel(
+        config: &OverlayConfig,
+        hmd: &Mat34,
+        spec: &PanelSpec,
+    ) -> (Mat34, f32, f32) {
+        let hud = config.head_locked.sanitized();
+        let w = hud.buttons_width_m;
+        let h = w * (hud_buttons_height(spec) as f32 / HUD_WIDTH as f32);
+        let ih = hud.info_width_m * (hud_info_height(spec) as f32 / HUD_WIDTH as f32);
+        let layout = compute_head_locked_layout(&hud, h, ih);
+        (hmd.mul_mat(&layout.buttons), w, h)
+    }
+
+    #[test]
+    fn head_locked_panel_follows_head_and_leaves_wrist_coordination() {
+        let config = head_locked_config(HudInfoPosition::Above);
+        let tracking = pointer_tracking(
+            Mat34::from_translation(-0.2, 1.0, -0.3),
+            Mat34::from_translation(0.2, 1.0, -0.3),
+        );
+        let (mut worker, test_dir) = make_test_worker(
+            "head_locked_follow",
+            config.clone(),
+            MockBackend::new(tracking),
+        );
+        worker.step_frame(Instant::now());
+
+        // ボタン群は HMD 基準で置かれ、情報欄も表示される
+        assert_eq!(worker.backend.last_transform_device, Some(HMD_DEVICE_INDEX));
+        let hud = config.head_locked.sanitized();
+        let bh = hud.buttons_width_m * (hud_buttons_height(&worker.spec) as f32 / HUD_WIDTH as f32);
+        let ih = hud.info_width_m * (hud_info_height(&worker.spec) as f32 / HUD_WIDTH as f32);
+        let layout = compute_head_locked_layout(&hud, bh, ih);
+        assert_eq!(worker.backend.last_transform, Some(layout.buttons));
+        assert_eq!(worker.backend.info_pose, layout.info);
+        assert_eq!(worker.backend.info_appearance_calls, 1);
+        // 透明度は画像側で付けるため、オーバーレイ全体の不透明度は 1.0
+        assert_eq!(worker.backend.last_alpha, Some(1.0));
+        assert!(worker.last_status.visible);
+        assert!(worker.last_peer_snapshot.peers.is_empty());
+
+        // 内容が変わらなければ情報欄の画像は送り直さない
+        worker.step_frame(Instant::now());
+        assert_eq!(worker.backend.info_appearance_calls, 1);
+
+        // 情報欄を表示しない設定にすると隠す
+        let mut hidden = config.clone();
+        hidden.head_locked.info_position = HudInfoPosition::Hidden;
+        worker.handle_command(WorkerCommand::UpdateConfig(hidden));
+        worker.step_frame(Instant::now());
+        assert!(worker.backend.info_pose.is_none());
+
+        // 情報欄を表示したまま手首へ戻すと、情報欄を隠して手首のコントローラ基準へ戻る
+        worker.handle_command(WorkerCommand::UpdateConfig(config.clone()));
+        worker.step_frame(Instant::now());
+        assert!(worker.backend.info_pose.is_some());
+        let wrist = OverlayConfig {
+            placement: PanelPlacement::Wrist,
+            ..config
+        };
+        worker.handle_command(WorkerCommand::UpdateConfig(wrist));
+        worker.step_frame(Instant::now());
+        assert!(worker.backend.info_pose.is_none());
+        assert_eq!(worker.backend.last_transform_device, Some(1));
+        assert!(!worker.hud_active);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn head_locked_buttons_press_with_either_hand_unless_restricted() {
+        let config = head_locked_config(HudInfoPosition::OppositeSide);
+        let hmd = Mat34::from_translation(0.0, 1.5, 0.0);
+        let idle_left = Mat34::from_translation(-0.2, 1.0, -0.3);
+        let idle_right = Mat34::from_translation(0.2, 1.0, -0.3);
+        let (mut worker, test_dir) = make_test_worker(
+            "head_locked_press",
+            config.clone(),
+            MockBackend::new(pointer_tracking(idle_left, idle_right)),
+        );
+        let (panel_world, w, h) = head_locked_panel(&config, &hmd, &worker.spec);
+        // パネルの正面 0.5m から、パネル上の (u, v) を真っ直ぐ指す姿勢
+        let aim = |u: f32, v: f32| {
+            panel_world.mul_mat(&Mat34::from_translation((u - 0.5) * w, (0.5 - v) * h, 0.5))
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        worker.step_frame(t0);
+
+        // 左手で指してトリガーを引くと、左手が振動して押される
+        worker.backend.tracking.left_pose = Some(aim(0.5, 0.5));
+        worker.step_frame(ms(16));
+        assert_eq!(worker.last_hovered_id.as_deref(), Some("action"));
+        worker.backend.tracking.left_trigger = 1.0;
+        worker.step_frame(ms(32));
+        assert_eq!(worker.backend.haptic_devices, vec![1]);
+
+        // 右手で指してもトリガーを引くと押せる
+        worker.backend.tracking.left_trigger = 0.0;
+        worker.backend.tracking.left_pose = Some(idle_left);
+        worker.backend.tracking.right_pose = Some(aim(0.5, 0.5));
+        worker.step_frame(ms(500));
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(516));
+        assert_eq!(worker.backend.haptic_devices, vec![1, 2]);
+
+        // 右手だけに限定すると、左手では押せない
+        let mut right_only = config.clone();
+        right_only.head_locked.pointer_hand = crate::types::PointerHand::Right;
+        worker.handle_command(WorkerCommand::UpdateConfig(right_only));
+        worker.backend.tracking.right_trigger = 0.0;
+        worker.backend.tracking.right_pose = Some(idle_right);
+        worker.backend.tracking.left_pose = Some(aim(0.5, 0.5));
+        worker.step_frame(ms(1000));
+        worker.backend.tracking.left_trigger = 1.0;
+        worker.step_frame(ms(1016));
+        assert_eq!(worker.backend.haptic_devices, vec![1, 2]);
+        assert!(worker.last_hovered_id.is_none());
+
+        // ボタン群の外を指してトリガーを引いても押されない
+        worker.backend.tracking.left_trigger = 0.0;
+        worker.backend.tracking.right_pose = Some(aim(1.8, 0.5));
+        worker.step_frame(ms(1500));
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(1516));
+        assert_eq!(worker.backend.haptic_devices, vec![1, 2]);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn head_locked_static_preview_places_info_as_configured() {
+        let spec = PanelSpec {
+            title: "Next".to_string(),
+            subtitle: String::new(),
+            accent_hex: "#006494".to_string(),
+            badges: vec![crate::types::StatusBadge {
+                label: "予定".to_string(),
+                value: "12:34".to_string(),
+                tone: crate::types::BadgeTone::Info,
+            }],
+            buttons: vec![OverlayButton {
+                id: "a".to_string(),
+                label: "A".to_string(),
+                sub_label: None,
+                style: ButtonStyle::Primary,
+                active: false,
+                enabled: true,
+            }],
+            footer_note: None,
+        };
+        let decode = |png_bytes: Vec<u8>| {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let reader = decoder.read_info().expect("png");
+            let info = reader.info();
+            (info.width, info.height)
+        };
+        let bh = hud_buttons_height(&spec);
+        let ih = hud_info_height(&spec);
+
+        let above = VrOverlayManager::render_static_preview(
+            &spec,
+            &head_locked_config(HudInfoPosition::Above),
+        )
+        .expect("above");
+        let (w, h) = decode(above);
+        assert_eq!(w, HUD_WIDTH);
+        assert!(h > bh + ih, "縦に並ぶ (h={h})");
+
+        let opposite = VrOverlayManager::render_static_preview(
+            &spec,
+            &head_locked_config(HudInfoPosition::OppositeSide),
+        )
+        .expect("opposite");
+        let (w, h) = decode(opposite);
+        assert!(w > HUD_WIDTH * 2, "左右に並ぶ (w={w})");
+        assert_eq!(h, bh.max(ih));
+
+        let hidden = VrOverlayManager::render_static_preview(
+            &spec,
+            &head_locked_config(HudInfoPosition::Hidden),
+        )
+        .expect("hidden");
+        assert_eq!(decode(hidden), (HUD_WIDTH, bh));
     }
 
     #[test]

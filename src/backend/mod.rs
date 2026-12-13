@@ -138,9 +138,40 @@ pub trait OverlayBackend: Send {
         Ok(())
     }
 
+    /// 視界固定時の情報欄を表示する専用オーバーレイを作成する（既に存在する場合は再利用）。
+    ///
+    /// 対応しないバックエンドは `Ok(false)` を返し、その場合は情報欄を表示しない。
+    fn ensure_info_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
+        Ok(false)
+    }
+
+    /// 情報欄オーバーレイの画像（トップダウン RGBA8888）・横幅 [m]・描画優先度を設定する。
+    fn set_info_appearance(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _width_m: f32,
+        _sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// 情報欄オーバーレイを指定デバイスの相対姿勢へ置いて表示する。`None` で非表示にする。
+    fn set_info_pose(
+        &mut self,
+        _device_index: u32,
+        _transform: Option<&Mat34>,
+    ) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
     /// 既知の外部オーバーレイキーを探索し、検出された表示名一覧を返す。
     fn detect_external_overlays(&mut self, extra_keys: &[String]) -> Vec<String>;
 }
+
+/// OpenVR の HMD のデバイス番号（視界固定時に相対姿勢の基準として使う）。
+pub const HMD_DEVICE_INDEX: u32 = 0;
 
 /// 非 VR 環境や単体テスト向けのノーオペレーションバックエンド。
 #[derive(Debug, Default)]
@@ -156,6 +187,10 @@ pub struct NullBackend {
     cursor_overlay_supported: bool,
     cursor_visible: bool,
     cursor_appearance_count: u32,
+    info_overlay_supported: bool,
+    info_visible: bool,
+    info_appearance_count: u32,
+    last_transform: Option<(u32, Mat34)>,
 }
 
 impl NullBackend {
@@ -173,7 +208,38 @@ impl NullBackend {
             cursor_overlay_supported: false,
             cursor_visible: false,
             cursor_appearance_count: 0,
+            info_overlay_supported: false,
+            info_visible: false,
+            info_appearance_count: 0,
+            last_transform: None,
         }
+    }
+
+    /// 情報欄オーバーレイに対応したことにする（テスト検証用）。
+    #[must_use]
+    pub const fn with_info_overlay(mut self) -> Self {
+        self.info_overlay_supported = true;
+        self
+    }
+
+    /// 情報欄オーバーレイが表示中かどうかを返す（テスト検証用）。
+    pub const fn info_visible(&self) -> bool {
+        self.info_visible
+    }
+
+    /// 情報欄オーバーレイの見た目を設定した回数を返す（テスト検証用）。
+    pub const fn info_appearance_count(&self) -> u32 {
+        self.info_appearance_count
+    }
+
+    /// パネルオーバーレイに最後に設定した `(デバイス番号, 相対姿勢)` を返す（テスト検証用）。
+    pub const fn last_transform(&self) -> Option<(u32, Mat34)> {
+        self.last_transform
+    }
+
+    /// パネルオーバーレイが表示中かどうかを返す（テスト検証用）。
+    pub const fn visible(&self) -> bool {
+        self.visible
     }
 
     /// カーソル専用オーバーレイに対応したことにする（テスト検証用）。
@@ -237,6 +303,7 @@ impl OverlayBackend for NullBackend {
         self.connected = false;
         self.visible = false;
         self.cursor_visible = false;
+        self.info_visible = false;
     }
 
     fn ensure_overlay(&mut self, _key: &str, _name: &str) -> Result<(), OverlayError> {
@@ -249,9 +316,10 @@ impl OverlayBackend for NullBackend {
 
     fn set_overlay_transform_relative(
         &mut self,
-        _device_index: u32,
-        _transform: &Mat34,
+        device_index: u32,
+        transform: &Mat34,
     ) -> Result<(), OverlayError> {
+        self.last_transform = Some((device_index, *transform));
         Ok(())
     }
 
@@ -314,6 +382,31 @@ impl OverlayBackend for NullBackend {
         transform: Option<&Mat34>,
     ) -> Result<(), OverlayError> {
         self.cursor_visible = transform.is_some();
+        Ok(())
+    }
+
+    fn ensure_info_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
+        Ok(self.info_overlay_supported)
+    }
+
+    fn set_info_appearance(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _width_m: f32,
+        _sort_order: u32,
+    ) -> Result<(), OverlayError> {
+        self.info_appearance_count = self.info_appearance_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn set_info_pose(
+        &mut self,
+        _device_index: u32,
+        transform: Option<&Mat34>,
+    ) -> Result<(), OverlayError> {
+        self.info_visible = transform.is_some();
         Ok(())
     }
 
