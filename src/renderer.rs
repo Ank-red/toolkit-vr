@@ -13,7 +13,8 @@ use fontdue::{Font, FontSettings};
 use crate::error::OverlayError;
 use crate::gesture::TouchTarget;
 use crate::types::{
-    BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, MountPreset, PanelSpec, PeerInfo,
+    BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, HudInfoPosition, MountPreset, PanelSpec,
+    PeerInfo, ScreenSide,
 };
 
 /// オーバーレイパネル横解像度 [px]。
@@ -22,6 +23,17 @@ pub const PANEL_WIDTH: u32 = 512;
 pub const PANEL_HEIGHT: u32 = 640;
 /// カーソル専用オーバーレイ画像の一辺 [px]（パネル画像と同じ縮尺）。
 pub const CURSOR_SPRITE_SIZE: u32 = 40;
+
+/// 視界固定時のボタン群・情報欄の画像横幅 [px]。
+pub const HUD_WIDTH: u32 = 512;
+/// 視界固定時に並べるボタンの最大数。
+pub const HUD_MAX_BUTTONS: usize = 6;
+/// 視界固定時のボタン 1 個の高さ [px]。
+const HUD_BUTTON_HEIGHT: i32 = 112;
+/// 視界固定時のボタン間の余白 [px]。
+const HUD_BUTTON_GAP: i32 = 12;
+/// 視界固定時の情報欄に並べるバッジの最大数。
+pub const HUD_MAX_BADGES: usize = 6;
 
 /// 下部システムバーの開始 Y 座標 [px]。
 const BOTTOM_BAR_Y: i32 = 564;
@@ -227,6 +239,283 @@ impl PanelRenderer {
                 .map_err(|e| OverlayError::Render(format!("PNG write: {e}")))?;
         }
         Ok(buf)
+    }
+
+    /// 視界固定時のボタン群を、透明な背景へ縦に並べて描画する。
+    ///
+    /// 画像の高さはボタンの数に合わせて決まる（横幅は [`HUD_WIDTH`]）。
+    /// カーソルが合っているボタンは不透明に、それ以外は `idle_alpha` の不透明度で描く。
+    pub fn render_hud_buttons(
+        &self,
+        spec: &PanelSpec,
+        hovered_id: Option<&str>,
+        idle_alpha: f32,
+    ) -> RenderedPanel {
+        let accent =
+            ColorRgba::from_hex(&spec.accent_hex).unwrap_or_else(|| ColorRgba::rgb(0, 100, 148));
+        let count = spec.buttons.len().min(HUD_MAX_BUTTONS);
+        let height = hud_buttons_height(spec);
+        let mut canvas = Canvas::new(HUD_WIDTH, height);
+        let mut targets = Vec::new();
+        let idle = if idle_alpha.is_finite() {
+            idle_alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let btn_w = HUD_WIDTH as i32;
+
+        for (i, btn) in spec.buttons.iter().take(count).enumerate() {
+            let x = 0;
+            let y = i as i32 * (HUD_BUTTON_HEIGHT + HUD_BUTTON_GAP);
+            let h = HUD_BUTTON_HEIGHT;
+            let is_hovered = btn.enabled && hovered_id == Some(btn.id.as_str());
+
+            let base_col = button_style_color(btn.style, accent);
+            let bg = if !btn.enabled {
+                ColorRgba::rgba(30, 41, 59, 200)
+            } else if is_hovered {
+                mix_color(base_col, ColorRgba::rgb(255, 255, 255), 0.16, 250)
+            } else if btn.active {
+                ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 250)
+            } else {
+                ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 235)
+            };
+            canvas.fill_rounded_rect(x, y, btn_w, h, 18, bg);
+            let (border_w, border) = if is_hovered {
+                (5, ColorRgba::rgb(224, 242, 254))
+            } else if btn.active {
+                (2, ColorRgba::rgba(255, 255, 255, 200))
+            } else {
+                (2, ColorRgba::rgba(255, 255, 255, 90))
+            };
+            canvas.stroke_rounded_rect(x, y, btn_w, h, 18, border_w, border);
+
+            let indicator_col = if !btn.enabled {
+                ColorRgba::rgba(100, 116, 139, 200)
+            } else if btn.active {
+                ColorRgba::rgb(134, 239, 172)
+            } else {
+                ColorRgba::rgba(226, 232, 240, 200)
+            };
+            canvas.fill_circle(x + 30, y + h / 2, 8, indicator_col);
+
+            let text_col = if btn.enabled {
+                ColorRgba::rgb(248, 250, 252)
+            } else {
+                ColorRgba::rgb(148, 163, 184)
+            };
+            let text_x = x + 54;
+            let text_w = (btn_w - 72) as f32;
+            if let Some(sub) = btn.sub_label.as_deref().filter(|s| !s.trim().is_empty()) {
+                self.draw_text(
+                    &mut canvas,
+                    &btn.label,
+                    text_x,
+                    y + 18,
+                    32.0,
+                    text_w,
+                    text_col,
+                );
+                self.draw_text(
+                    &mut canvas,
+                    sub,
+                    text_x,
+                    y + 64,
+                    22.0,
+                    text_w,
+                    ColorRgba::rgba(226, 232, 240, 225),
+                );
+            } else {
+                self.draw_text(
+                    &mut canvas,
+                    &btn.label,
+                    text_x,
+                    y + 36,
+                    36.0,
+                    text_w,
+                    text_col,
+                );
+            }
+
+            // カーソルが合っていないボタンは半透明にする
+            let alpha = if is_hovered {
+                1.0
+            } else if btn.enabled {
+                idle
+            } else {
+                idle * 0.7
+            };
+            canvas.scale_alpha_rect(x, y, btn_w, h, alpha);
+
+            targets.push(hud_rect_to_target(
+                btn.id.clone(),
+                x,
+                y,
+                btn_w,
+                h,
+                height,
+                btn.enabled,
+            ));
+        }
+
+        RenderedPanel {
+            width: HUD_WIDTH,
+            height,
+            rgba: canvas.pixels,
+            targets,
+        }
+    }
+
+    /// 視界固定時の情報欄（タイトル・サブタイトル・ステータスバッジ）を描画する。
+    ///
+    /// 画像の高さはバッジの数に合わせて決まり（横幅は [`HUD_WIDTH`]）、
+    /// 全体を `alpha` の不透明度で描く。
+    pub fn render_hud_info(&self, spec: &PanelSpec, alpha: f32) -> RenderedPanel {
+        let accent =
+            ColorRgba::from_hex(&spec.accent_hex).unwrap_or_else(|| ColorRgba::rgb(0, 100, 148));
+        let has_subtitle = !spec.subtitle.trim().is_empty();
+        let count = spec.badges.len().min(HUD_MAX_BADGES);
+        let pad = HUD_INFO_PAD;
+        let row_h = HUD_INFO_ROW_HEIGHT;
+        let row_gap = HUD_INFO_ROW_GAP;
+        let header_h = hud_info_header_height(spec);
+        let height = hud_info_height(spec);
+        let width = HUD_WIDTH as i32;
+        let mut canvas = Canvas::new(HUD_WIDTH, height);
+
+        canvas.fill_rounded_rect(
+            0,
+            0,
+            width,
+            height as i32,
+            20,
+            ColorRgba::rgba(13, 20, 32, 235),
+        );
+        canvas.stroke_rounded_rect(
+            0,
+            0,
+            width,
+            height as i32,
+            20,
+            2,
+            ColorRgba::rgba(accent.r, accent.g, accent.b, 200),
+        );
+        canvas.fill_rounded_rect(pad, pad + 2, 8, header_h - 8, 4, accent);
+        self.draw_text(
+            &mut canvas,
+            &spec.title,
+            pad + 22,
+            pad,
+            32.0,
+            (width - pad * 2 - 22) as f32,
+            ColorRgba::rgb(248, 250, 252),
+        );
+        if has_subtitle {
+            self.draw_text(
+                &mut canvas,
+                &spec.subtitle,
+                pad + 22,
+                pad + 44,
+                20.0,
+                (width - pad * 2 - 22) as f32,
+                ColorRgba::rgb(148, 163, 184),
+            );
+        }
+
+        let start_y = pad + header_h + 14;
+        let col_w = (width - pad * 2 - 10) / 2;
+        for (i, badge) in spec.badges.iter().take(count).enumerate() {
+            let col = (i % 2) as i32;
+            let row = (i / 2) as i32;
+            let x = pad + col * (col_w + 10);
+            let y = start_y + row * (row_h + row_gap);
+            canvas.fill_rounded_rect(x, y, col_w, row_h, 12, ColorRgba::rgba(24, 34, 52, 235));
+            canvas.fill_circle(x + 16, y + 20, 6, badge_tone_color(badge.tone));
+            self.draw_text(
+                &mut canvas,
+                &badge.label,
+                x + 30,
+                y + 9,
+                18.0,
+                (col_w - 40) as f32,
+                ColorRgba::rgb(148, 163, 184),
+            );
+            self.draw_text(
+                &mut canvas,
+                &badge.value,
+                x + 14,
+                y + 36,
+                30.0,
+                (col_w - 24) as f32,
+                ColorRgba::rgb(241, 245, 249),
+            );
+        }
+
+        let safe_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        canvas.scale_alpha_rect(0, 0, width, height as i32, safe_alpha);
+
+        RenderedPanel {
+            width: HUD_WIDTH,
+            height,
+            rgba: canvas.pixels,
+            targets: Vec::new(),
+        }
+    }
+
+    /// 視界固定時のボタン群と情報欄を、設定した位置関係どおりに 1 枚へ並べたプレビュー画像を返す。
+    ///
+    /// 情報欄を反対側に置く設定では左右に並べ、上下に置く設定では縦に並べる。
+    pub fn compose_hud_preview(
+        &self,
+        buttons: &RenderedPanel,
+        info: Option<&RenderedPanel>,
+        side: ScreenSide,
+        info_position: HudInfoPosition,
+    ) -> RenderedPanel {
+        const GAP: u32 = 24;
+        let Some(info) = info.filter(|_| info_position != HudInfoPosition::Hidden) else {
+            return RenderedPanel {
+                width: buttons.width,
+                height: buttons.height,
+                rgba: buttons.rgba.clone(),
+                targets: Vec::new(),
+            };
+        };
+        let (width, height, buttons_at, info_at) = match info_position {
+            HudInfoPosition::Above => (
+                buttons.width.max(info.width),
+                info.height + GAP + buttons.height,
+                (0, info.height + GAP),
+                (0, 0),
+            ),
+            HudInfoPosition::Below => (
+                buttons.width.max(info.width),
+                buttons.height + GAP + info.height,
+                (0, 0),
+                (0, buttons.height + GAP),
+            ),
+            HudInfoPosition::OppositeSide | HudInfoPosition::Hidden => {
+                let w = buttons.width + GAP * 4 + info.width;
+                let h = buttons.height.max(info.height);
+                match side {
+                    ScreenSide::Right => (w, h, (info.width + GAP * 4, 0), (0, 0)),
+                    ScreenSide::Left => (w, h, (0, 0), (buttons.width + GAP * 4, 0)),
+                }
+            }
+        };
+        let mut canvas = Canvas::new(width, height);
+        canvas.blit(buttons, buttons_at.0, buttons_at.1);
+        canvas.blit(info, info_at.0, info_at.1);
+        RenderedPanel {
+            width,
+            height,
+            rgba: canvas.pixels,
+            targets: Vec::new(),
+        }
     }
 
     /// 上部ピア切替タブバーと共存モード切替チップを描画する。
@@ -696,6 +985,61 @@ fn rect_to_target(id: String, x: i32, y: i32, w: i32, h: i32, enabled: bool) -> 
     }
 }
 
+/// 視界固定時の情報欄の外側余白 [px]。
+const HUD_INFO_PAD: i32 = 20;
+/// 視界固定時の情報欄のバッジ 1 行の高さ [px]。
+const HUD_INFO_ROW_HEIGHT: i32 = 80;
+/// 視界固定時の情報欄のバッジ行間の余白 [px]。
+const HUD_INFO_ROW_GAP: i32 = 10;
+
+/// 視界固定時のボタン群画像の高さ [px] を返す（ボタンが無い場合も 1 個分の高さを確保する）。
+pub fn hud_buttons_height(spec: &PanelSpec) -> u32 {
+    let rows = spec.buttons.len().clamp(1, HUD_MAX_BUTTONS) as i32;
+    (rows * HUD_BUTTON_HEIGHT + (rows - 1) * HUD_BUTTON_GAP) as u32
+}
+
+/// 視界固定時の情報欄の見出し部分の高さ [px]。
+fn hud_info_header_height(spec: &PanelSpec) -> i32 {
+    if spec.subtitle.trim().is_empty() {
+        48
+    } else {
+        76
+    }
+}
+
+/// 視界固定時の情報欄画像の高さ [px] を返す。
+pub fn hud_info_height(spec: &PanelSpec) -> u32 {
+    let rows = spec.badges.len().min(HUD_MAX_BADGES).div_ceil(2) as i32;
+    let badges_h = if rows > 0 {
+        14 + rows * HUD_INFO_ROW_HEIGHT + (rows - 1) * HUD_INFO_ROW_GAP
+    } else {
+        0
+    };
+    (HUD_INFO_PAD * 2 + hud_info_header_height(spec) + badges_h) as u32
+}
+
+/// 視界固定時の画像（横幅 [`HUD_WIDTH`]・高さ `height`）上の矩形を UV タッチターゲットへ変換する。
+fn hud_rect_to_target(
+    id: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    height: u32,
+    enabled: bool,
+) -> TouchTarget {
+    let pw = HUD_WIDTH as f32;
+    let ph = height.max(1) as f32;
+    TouchTarget {
+        id,
+        u_min: (x as f32 / pw).clamp(0.0, 1.0),
+        u_max: ((x + w) as f32 / pw).clamp(0.0, 1.0),
+        v_min: (y as f32 / ph).clamp(0.0, 1.0),
+        v_max: ((y + h) as f32 / ph).clamp(0.0, 1.0),
+        enabled,
+    }
+}
+
 /// バッジ色調に対応するドット色。
 fn badge_tone_color(tone: BadgeTone) -> ColorRgba {
     match tone {
@@ -1020,6 +1364,46 @@ impl Canvas {
         self.pixels[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
     }
 
+    /// 矩形範囲の画素の不透明度に `factor` (0.0..=1.0) を掛ける。
+    fn scale_alpha_rect(&mut self, x: i32, y: i32, w: i32, h: i32, factor: f32) {
+        if !factor.is_finite() || factor >= 1.0 {
+            return;
+        }
+        let f = factor.max(0.0);
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let idx = ((py as u32 * self.width + px as u32) * 4 + 3) as usize;
+                self.pixels[idx] = (self.pixels[idx] as f32 * f).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// 別の画像を `(x, y)` を左上として上書きで貼り付ける（はみ出した部分は捨てる）。
+    fn blit(&mut self, src: &RenderedPanel, x: u32, y: u32) {
+        let expected = (src.width as usize) * (src.height as usize) * 4;
+        if src.rgba.len() != expected {
+            return;
+        }
+        for sy in 0..src.height {
+            let dy = y + sy;
+            if dy >= self.height {
+                break;
+            }
+            let copy_w = src.width.min(self.width.saturating_sub(x));
+            if copy_w == 0 {
+                return;
+            }
+            let s = ((sy * src.width) * 4) as usize;
+            let d = ((dy * self.width + x) * 4) as usize;
+            let n = (copy_w * 4) as usize;
+            self.pixels[d..d + n].copy_from_slice(&src.rgba[s..s + n]);
+        }
+    }
+
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: ColorRgba) {
         for py in y..(y + h) {
             for px in x..(x + w) {
@@ -1338,6 +1722,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hud_buttons_turn_opaque_only_under_the_cursor() {
+        let renderer = PanelRenderer::new();
+        let spec = sample_spec();
+        let count = spec.buttons.len().min(HUD_MAX_BUTTONS);
+        assert!(count >= 2, "ボタンが 2 個以上あること");
+        let first = spec.buttons[0].id.clone();
+
+        let idle = renderer.render_hud_buttons(&spec, None, 0.4);
+        let hovered = renderer.render_hud_buttons(&spec, Some(&first), 0.4);
+        assert_eq!(idle.width, HUD_WIDTH);
+        assert_eq!(idle.height, hud_buttons_height(&spec));
+        assert_eq!(idle.rgba.len(), (idle.width * idle.height * 4) as usize);
+        assert_eq!(idle.targets.len(), count);
+
+        // ボタン中央付近（文字のない右寄り）の不透明度を比べる
+        let alpha_at = |panel: &RenderedPanel, target: &TouchTarget| {
+            let x = (target.u_max * panel.width as f32) as u32 - 20;
+            let y = ((target.v_min + target.v_max) * 0.5 * panel.height as f32) as u32;
+            panel.rgba[((y * panel.width + x) * 4 + 3) as usize]
+        };
+        let first_idle = alpha_at(&idle, &idle.targets[0]);
+        let first_hover = alpha_at(&hovered, &hovered.targets[0]);
+        let second_hover = alpha_at(&hovered, &hovered.targets[1]);
+        assert!(first_hover >= 245, "カーソル下は不透明 ({first_hover})");
+        assert!(first_idle < 120, "カーソルが無いと半透明 ({first_idle})");
+        assert!(
+            second_hover < 120,
+            "他のボタンは半透明のまま ({second_hover})"
+        );
+
+        // ボタンの間は透明
+        let gap_y = (idle.targets[0].v_max * idle.height as f32) as u32 + HUD_BUTTON_GAP as u32 / 2;
+        assert_eq!(idle.rgba[((gap_y * idle.width + 256) * 4 + 3) as usize], 0);
+    }
+
+    #[test]
+    fn hud_info_height_matches_badges_and_applies_alpha() {
+        let renderer = PanelRenderer::new();
+        let spec = sample_spec();
+        let info = renderer.render_hud_info(&spec, 0.5);
+        assert_eq!(info.width, HUD_WIDTH);
+        assert_eq!(info.height, hud_info_height(&spec));
+        assert!(info.targets.is_empty());
+        let center = ((info.height / 2 * info.width + 4) * 4 + 3) as usize;
+        let a = info.rgba[center];
+        assert!((100..=135).contains(&a), "背景は指定の不透明度 ({a})");
+
+        let mut no_badges = spec.clone();
+        no_badges.badges.clear();
+        assert!(hud_info_height(&no_badges) < info.height);
     }
 
     #[test]

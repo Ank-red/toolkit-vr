@@ -6,7 +6,10 @@
 use std::ops::{Add, Sub};
 
 use crate::renderer::{PANEL_HEIGHT, PANEL_WIDTH};
-use crate::types::{CustomOffset, MountPreset, OverlayConfig, sanitize_f32};
+use crate::types::{
+    CustomOffset, HeadLockedConfig, HudInfoPosition, MountPreset, OverlayConfig, ScreenSide,
+    sanitize_f32,
+};
 
 /// 並列スタック表示（`StackedOffset`）時のパネル間余白 [m]。
 const STACK_MARGIN_M: f32 = 0.020;
@@ -447,6 +450,70 @@ pub fn compute_mount_matrix(
     base_mat.mul_mat(&custom_local_mat)
 }
 
+/// 視界固定時に、ボタン群と情報欄の間に空ける余白 [m]。
+pub const HUD_PANEL_GAP_M: f32 = 0.015;
+
+/// 視界固定時の各パネルの HMD 基準の相対姿勢。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadLockedLayout {
+    /// ボタン群の HMD 基準姿勢。
+    pub buttons: Mat34,
+    /// 情報欄の HMD 基準姿勢（表示しない場合は `None`）。
+    pub info: Option<Mat34>,
+}
+
+/// 視線の正面から `side` 側へ `horizontal_deg`、上へ `vertical_deg` 振った方向へ、
+/// 距離 `distance_m` の位置に、目の方を向けたパネルの HMD 基準姿勢を返す。
+fn head_locked_panel_matrix(
+    side: ScreenSide,
+    horizontal_deg: f32,
+    vertical_deg: f32,
+    distance_m: f32,
+) -> Mat34 {
+    // HMD ローカル座標系: +X 右, +Y 上, -Z 視線前方。
+    // Y 軸回りの正の回転は前方 (-Z) を左 (-X) へ振るため、右側へ置くときは負の角度にする。
+    let yaw = match side {
+        ScreenSide::Right => -horizontal_deg,
+        ScreenSide::Left => horizontal_deg,
+    };
+    let rot = Mat34::from_euler_deg(vertical_deg, yaw, 0.0);
+    let pos = rot.transform_point(Vec3::new(0.0, 0.0, -distance_m));
+    Mat34::from_translation_euler_deg(pos, vertical_deg, yaw, 0.0)
+}
+
+/// 視界固定設定から、ボタン群と情報欄の HMD 基準姿勢を算出する。
+///
+/// `buttons_height_m` / `info_height_m` は各パネルの縦寸法 [m]。情報欄を上下に置く場合は
+/// ボタン群と同じ面の上で縦方向へずらし、反対側に置く場合は左右対称の位置へ置く。
+pub fn compute_head_locked_layout(
+    cfg: &HeadLockedConfig,
+    buttons_height_m: f32,
+    info_height_m: f32,
+) -> HeadLockedLayout {
+    let safe = cfg.sanitized();
+    let buttons = head_locked_panel_matrix(
+        safe.side,
+        safe.horizontal_angle_deg,
+        safe.vertical_angle_deg,
+        safe.distance_m,
+    );
+    let bh = sanitize_f32(buttons_height_m, 0.25, 0.01, 2.0);
+    let ih = sanitize_f32(info_height_m, 0.12, 0.01, 2.0);
+    let shift = bh / 2.0 + HUD_PANEL_GAP_M + ih / 2.0;
+    let info = match safe.info_position {
+        HudInfoPosition::Above => Some(buttons.mul_mat(&Mat34::from_translation(0.0, shift, 0.0))),
+        HudInfoPosition::Below => Some(buttons.mul_mat(&Mat34::from_translation(0.0, -shift, 0.0))),
+        HudInfoPosition::OppositeSide => Some(head_locked_panel_matrix(
+            safe.side.opposite(),
+            safe.horizontal_angle_deg,
+            safe.vertical_angle_deg,
+            safe.distance_m,
+        )),
+        HudInfoPosition::Hidden => None,
+    };
+    HeadLockedLayout { buttons, info }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +754,109 @@ mod tests {
         let mount = compute_mount_matrix(MountPreset::LeftInnerWrist, &bad_custom, 0, f32::NAN);
         assert!(mount.is_finite());
     }
+
+    #[test]
+    fn head_locked_buttons_sit_on_the_chosen_side_and_face_the_eyes() {
+        for side in [ScreenSide::Left, ScreenSide::Right] {
+            let cfg = HeadLockedConfig {
+                side,
+                horizontal_angle_deg: 30.0,
+                vertical_angle_deg: -10.0,
+                distance_m: 1.0,
+                ..HeadLockedConfig::default()
+            };
+            let layout = compute_head_locked_layout(&cfg, 0.25, 0.12);
+            let p = layout.buttons.position();
+            // 前方・指定した側・やや下にある
+            assert!(p.z < 0.0, "{side:?}: 前方にあること ({p:?})");
+            match side {
+                ScreenSide::Right => assert!(p.x > 0.3, "右側にあること ({p:?})"),
+                ScreenSide::Left => assert!(p.x < -0.3, "左側にあること ({p:?})"),
+            }
+            assert!(p.y < 0.0, "やや下にあること ({p:?})");
+            assert!(
+                (p.length() - 1.0).abs() < 1e-4,
+                "距離が設定どおりであること"
+            );
+            // 前面が目（原点）の方を向き、文字が上下逆にならない
+            let to_eye = Vec3::new(-p.x, -p.y, -p.z).normalized().expect("dir");
+            assert!(layout.buttons.normal_pos_z().dot(to_eye) > 0.999);
+            assert!(layout.buttons.up_pos_y().y > 0.9);
+        }
+    }
+
+    #[test]
+    fn head_locked_info_panel_follows_the_chosen_position() {
+        let base = HeadLockedConfig {
+            side: ScreenSide::Right,
+            vertical_angle_deg: 0.0,
+            ..HeadLockedConfig::default()
+        };
+        let bh = 0.25;
+        let ih = 0.12;
+        let shift = bh / 2.0 + HUD_PANEL_GAP_M + ih / 2.0;
+
+        let above = compute_head_locked_layout(
+            &HeadLockedConfig {
+                info_position: HudInfoPosition::Above,
+                ..base
+            },
+            bh,
+            ih,
+        );
+        let info = above.info.expect("above");
+        let dy = info.position().y - above.buttons.position().y;
+        assert!((dy - shift).abs() < 1e-4, "ボタン群のすぐ上 (dy={dy})");
+
+        let below = compute_head_locked_layout(
+            &HeadLockedConfig {
+                info_position: HudInfoPosition::Below,
+                ..base
+            },
+            bh,
+            ih,
+        );
+        let dy = below.info.expect("below").position().y - below.buttons.position().y;
+        assert!((dy + shift).abs() < 1e-4, "ボタン群のすぐ下 (dy={dy})");
+
+        let opposite = compute_head_locked_layout(
+            &HeadLockedConfig {
+                info_position: HudInfoPosition::OppositeSide,
+                ..base
+            },
+            bh,
+            ih,
+        );
+        let bp = opposite.buttons.position();
+        let ip = opposite.info.expect("opposite").position();
+        assert!((bp.x + ip.x).abs() < 1e-4 && bp.x > 0.0, "左右対称の位置");
+        assert!((bp.y - ip.y).abs() < 1e-4 && (bp.z - ip.z).abs() < 1e-4);
+
+        let hidden = compute_head_locked_layout(
+            &HeadLockedConfig {
+                info_position: HudInfoPosition::Hidden,
+                ..base
+            },
+            bh,
+            ih,
+        );
+        assert!(hidden.info.is_none());
+    }
+
+    #[test]
+    fn head_locked_layout_stays_finite_for_broken_settings() {
+        let cfg = HeadLockedConfig {
+            horizontal_angle_deg: f32::NAN,
+            vertical_angle_deg: f32::INFINITY,
+            distance_m: -5.0,
+            ..HeadLockedConfig::default()
+        };
+        let layout = compute_head_locked_layout(&cfg, f32::NAN, f32::INFINITY);
+        assert!(layout.buttons.is_finite());
+        assert!(layout.info.is_some_and(|m| m.is_finite()));
+        assert!(layout.buttons.position().length() >= 0.3 - 1e-4);
+    }
+
     #[test]
     fn ray_hits_panel_front_and_rejects_back_or_parallel_rays() {
         // パネル: 原点で +Z（手前）を向く 0.20m x 0.25m
