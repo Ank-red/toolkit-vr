@@ -16,7 +16,7 @@
 - `build.rs`: `bundled-font` feature 有効時に `assets/fonts/NotoSansJP-*.woff2`（または `.ttf`）を自動検出し、`toolkit_vr_has_bundled_font` cfg フラグとパス環境変数を設定する。
 - `assets/fonts/`: 同梱フォントおよびライセンスファイル（`OFL.txt`）。
 - `src/`:
-  - `backend/`: OpenVR ABI 構造体・`libloading` 動的ロード・SteamVR ランタイム検出（`openvrpaths.vrpath` 含む）。
+  - `backend/`: OpenVR ABI 構造体・`libloading` 動的ロード・SteamVR ランタイム検出（`openvr.rs`、`openvrpaths.vrpath` 含む）・Windows 向け Direct3D 11 テクスチャ描画（`d3d11.rs`）。
   - `math` / `gesture`: 座標変換・腕時計チラ見ジェスチャー（ヒステリシス判定）・反対手コントローラ物理タッチ判定（デバウンス・ラッチ）。
   - `coordinator`: `%LOCALAPPDATA%/toolkit-vr/peers/` を介した複数アプリ間の競合検知とタブ／スタック切替調整。
   - `renderer`: `wuff`（WOFF2 デコード）＋ `fontdue` による純粋 Rust テクスチャ描画と OS フォントフォールバック。

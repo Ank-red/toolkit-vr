@@ -38,7 +38,7 @@ CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）では `ubuntu-
 | `src/gesture.rs` | 腕時計チラ見ジェスチャー（ヒステリシス・操作中ロック・非有限防御）および物理タッチ状態機械（デバウンス・ラッチ） |
 | `src/renderer.rs` | `wuff`（WOFF2 展開）＋ `fontdue` による 512×640 RGBA ソフトウェア描画、動的ボタン高さ計算、テキスト省略記号 `…`、PNG エンコード |
 | `src/coordinator.rs` | `%LOCALAPPDATA%/toolkit-vr/peers/` を用いた本クレート採用アプリ間の自動検知・アクティブ切替・肘側スタック順調停 |
-| `src/backend/` | OpenVR C ABI 構造体定義・`libloading` 実行時動的ロード・`openvrpaths.vrpath` 解析・`NullBackend` |
+| `src/backend/` | OpenVR C ABI 構造体定義・`libloading` 実行時動的ロード・`openvrpaths.vrpath` 解析・`NullBackend`（`openvr.rs`）・Windows 向け Direct3D 11 テクスチャ描画（`d3d11.rs`） |
 | `src/manager.rs` | 60Hz バックグラウンドワーカースレッド、`RunningResetGuard`（パニック時 RAII 停止）、外部競合自動退避＆タッチ中ワープ抑止、診断ログ保護 |
 | `src/error.rs` | `thiserror` ベースのエラー型 `OverlayError` |
 
@@ -92,8 +92,8 @@ bunx -p wawoff2 woff2_compress.js `
 本リポジトリは Pure Rust クレートのため `package.json` を持たず、[`toolkit-dev.config.json`](../toolkit-dev.config.json) を配置した上で並列リポジトリ `../toolkit-dev` から実行できます：
 
 ```bash
-bun run ../toolkit-dev/tools/changelog.ts --cwd .
-bun run ../toolkit-dev/tools/release.ts pre --dry-run
+bun run ../toolkit-dev/src/changelog.ts --cwd .
+bun run ../toolkit-dev/src/release.ts pre --dry-run
 ```
 
 ---
