@@ -84,21 +84,24 @@ bunx -p wawoff2 woff2_compress.js `
 - 通常の開発・改修は `develop` ブランチへ統合し、リリース時に `develop` → `prime` の Pull Request を作成します。
 - バージョン更新・タグ作成・`prime` へのマージは人間が承認して行います。
 
-### GitHub Actions 自動プレリリース（推奨フロー）
+### 統合 CI・リリース・crates.io 公開フロー（`.github/workflows/ci.yml`）
 
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) は以下の 3 トリガーに対応しています：
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) で検証（`verify`）・タグ作成・GitHub Release・crates.io Trusted Publishing 公開を一元管理しています：
 
-1. **`prime` ブランチへの push（PR マージ時）**: `Cargo.toml` の `[package] version` が未タグの SemVer プレリリース（例: `1.0.0-pre.5`）である場合、全検証ゲート（`fmt`, `clippy`, `test`, `test --no-default-features`）通過後に同一ジョブ内で注釈付きタグ `v1.0.0-pre.5` の作成・push・GitHub Prerelease 公開までを自動完走します（既存タグや安定版バージョンではスキップ）。
-2. **`v*` タグの push**: 安定版リリース（例: `v1.0.0`）または手動タグ push 時に検証通過後 GitHub Release を作成・更新します。
-3. **`workflow_dispatch`**: 最新タグに対して `prerelease`（`auto` / `true` / `false`）を指定して手動再生成できます。
+1. **`prime` ブランチへの push（PR マージ時）**: `ubuntu-latest` / `windows-latest` の 4 検証ゲート通過後、`release` ジョブが `@ankred/toolkit-dev` の `ci-release --crates` を実行します。
+   - **既存タグあり**: スキップして正常終了します。
+   - **未タグのプレリリース版**: 注釈付きタグ作成・push・GitHub Pre-release 公開のみを行い、**crates.io への公開は強制遮断**されます。
+   - **未タグの安定版**: 注釈付きタグ作成・push・正式版 GitHub Release 公開に加え、crates.io 未公開なら `rust-lang/crates-io-auth-action@v1`（OIDC Trusted Publishing）で一時トークンを取得し `cargo publish` まで自動完走します。
+2. **`v*` タグの push / `workflow_dispatch`**: リリースノートの再生成や未公開安定版の冪等公開に対応します（プレリリース版に `prerelease=false` を指定しても強制的にプレリリースとして扱います）。
 
-### ローカルでの CHANGELOG 生成（`@ankred/toolkit-dev` 隣接実行）
+### ローカルでの CHANGELOG / バージョン更新（`@ankred/toolkit-dev` 経由）
 
-本リポジトリは Pure Rust クレートのため `package.json` を持たず、[`toolkit-dev.config.json`](../toolkit-dev.config.json) を配置した上で並列リポジトリ `../toolkit-dev` から実行できます：
+本リポジトリは Pure Rust クレートのため `package.json` を持たず、[`toolkit-dev.config.json`](../toolkit-dev.config.json) を配置した上で `bunx @ankred/toolkit-dev@latest` から実行できます：
 
 ```bash
-bun run ../toolkit-dev/src/changelog.ts --cwd .
-bun run ../toolkit-dev/src/release.ts pre --dry-run
+bunx @ankred/toolkit-dev@latest changelog --cwd .
+bunx @ankred/toolkit-dev@latest release pre --no-push
+bunx @ankred/toolkit-dev@latest release patch --no-push
 ```
 
 ---

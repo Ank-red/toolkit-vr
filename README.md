@@ -26,14 +26,14 @@ Tauri や特定アプリの業務ロジックに依存せず、ビルド時に C
 
 ```toml
 [dependencies]
-toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git", branch = "prime" }
+toolkit-vr = "1.0"
 ```
 
 同梱フォント（Noto Sans JP WOFF2）を無効化してバイナリサイズを抑え、OS フォントのみ使う場合：
 
 ```toml
 [dependencies]
-toolkit-vr = { git = "https://github.com/Ank-red/toolkit-vr.git", branch = "prime", default-features = false }
+toolkit-vr = { version = "1.0", default-features = false }
 ```
 
 ---
