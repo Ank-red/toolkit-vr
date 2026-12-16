@@ -173,6 +173,11 @@ impl D3d11PanelTextures {
         })
     }
 
+    /// 現在の確保済みテクスチャ寸法 `(width, height)` を返す（未確保時は `(0, 0)`）。
+    pub(super) const fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     /// RGBA 画像を次のテクスチャへ書き込み、そのテクスチャ（`ID3D11Texture2D*`）を返す。
     pub(super) fn write(
         &mut self,
@@ -185,10 +190,21 @@ impl D3d11PanelTextures {
             return Err("RGBA バッファ長が寸法と一致しません".to_string());
         }
         if self.size != (width, height) {
-            self.release_textures();
-            for idx in 0..TEXTURE_COUNT {
-                self.textures[idx] = self.create_texture(width, height)?;
+            let mut new_textures = [std::ptr::null_mut(); TEXTURE_COUNT];
+            for slot in &mut new_textures {
+                match self.create_texture(width, height) {
+                    Ok(tex) => *slot = tex,
+                    Err(e) => {
+                        for created in new_textures {
+                            // SAFETY: 直前に自身が作成したテクスチャのみを解放する。
+                            unsafe { release(created) };
+                        }
+                        return Err(e);
+                    }
+                }
             }
+            self.release_textures();
+            self.textures = new_textures;
             self.size = (width, height);
             self.next = 0;
         }

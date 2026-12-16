@@ -62,7 +62,7 @@ pub(crate) fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppIdentity {
-    /// 一意なアプリ ID（例: `"machirun-beluga"`, `"my-vr-tool"`）。
+    /// 一意なアプリ ID（例: `"my-vr-overlay"`, `"my-vr-tool"`）。
     pub app_id: String,
     /// パネルや通知に表示する正式名称。
     pub display_name: String,
@@ -259,7 +259,7 @@ impl CoexistenceMode {
 
 /// マウント位置・角度のユーザー微調整オフセット（パネルローカル基準）。
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CustomOffset {
     /// パネルローカル X オフセット [m]（右方向、右手装着時は左右ミラー反転）。
     pub x_m: f32,
@@ -291,7 +291,7 @@ impl CustomOffset {
 
 /// 腕時計チラ見ジェスチャー判定パラメータ。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct WatchGestureConfig {
     /// ジェスチャー連動表示を有効にする（false の場合は常時表示）。
     pub enabled: bool,
@@ -372,7 +372,7 @@ fn default_pointer_offset_m() -> [f32; 3] {
 /// カーソルを表示し、トリガーを引いた瞬間にカーソル下のボタンを押下する。
 /// パネルへ近づけたり重ねたりしただけでは押下しない。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct TouchConfig {
     /// 光線がパネルへ届く最大距離 [m]。これより遠い位置からはカーソルを表示しない。
     #[serde(default = "default_ray_max_distance_m")]
@@ -613,7 +613,7 @@ fn default_evade_sort_order_boost() -> u32 {
 
 /// オーバーレイ動作設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct OverlayConfig {
     /// パネル横幅 [m]（高さはアスペクト比 512:640 から自動算出）。
     pub width_m: f32,
@@ -1169,5 +1169,34 @@ mod tests {
         assert!(tc.debounce_ms <= 60_000);
         assert!(tc.haptic_pulse_us <= 3_999);
         assert!(tc.pointer_offset_m.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn partial_json_deserializes_with_defaults_for_config_structs() {
+        let empty_cfg: OverlayConfig = serde_json::from_str("{}").expect("empty OverlayConfig");
+        assert_eq!(empty_cfg, OverlayConfig::default());
+
+        let partial_json = r#"{
+            "widthM": 0.2,
+            "customOffset": { "xM": 0.05 },
+            "watchGesture": { "enabled": false },
+            "touch": { "debounceMs": 500 }
+        }"#;
+        let partial: OverlayConfig = serde_json::from_str(partial_json).expect("partial config");
+        let defaults = OverlayConfig::default();
+        assert!((partial.width_m - 0.2).abs() < 1e-6);
+        assert!((partial.alpha - defaults.alpha).abs() < 1e-6);
+        assert!((partial.custom_offset.x_m - 0.05).abs() < 1e-6);
+        assert_eq!(partial.custom_offset.y_m, 0.0);
+        assert!(!partial.watch_gesture.enabled);
+        assert_eq!(
+            partial.watch_gesture.show_normal_angle_deg,
+            defaults.watch_gesture.show_normal_angle_deg
+        );
+        assert_eq!(partial.touch.debounce_ms, 500);
+        assert_eq!(
+            partial.touch.haptic_pulse_us,
+            defaults.touch.haptic_pulse_us
+        );
     }
 }

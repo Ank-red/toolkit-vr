@@ -263,7 +263,9 @@ impl Mat34 {
     }
 }
 
-/// パネルローカル空間における指先座標。
+/// パネルローカル空間における任意の 3D 点の投影座標。
+///
+/// 通常の光線ポインティング判定には [`PanelRayHit`] および [`world_ray_to_panel_hit`] を使用する。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PanelLocalPoint {
     /// 横方向 UV 座標（左端 = `0.0`, 右端 = `1.0`）。
@@ -281,7 +283,9 @@ impl PanelLocalPoint {
     }
 }
 
-/// ワールド空間の指先位置をパネルローカル UV + 深度に変換する。
+/// ワールド空間の任意の点をパネルローカル UV + 深度に変換する。
+///
+/// コントローラ光線とパネル面の交点判定には [`world_ray_to_panel_hit`] を使用する。
 pub fn world_point_to_panel_local(
     panel_world: &Mat34,
     point_world: Vec3,
