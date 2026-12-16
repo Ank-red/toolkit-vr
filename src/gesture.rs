@@ -243,6 +243,11 @@ impl TouchTracker {
         }
     }
 
+    /// 操作対象の手を切り替えた際、新しい手の前フレーム押下状態へ内部状態を同期する。
+    pub fn sync_trigger_pressed(&mut self, was_pressed: bool) {
+        self.trigger_was_pressed = was_pressed;
+    }
+
     /// 光線の当たり位置・トリガー状態・ターゲット一覧からホバー・押下を判定する。
     pub fn update(
         &mut self,

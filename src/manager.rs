@@ -291,6 +291,8 @@ impl VrOverlayManager {
                     last_info_pose_sent: None,
                     hud_left_trigger: TriggerState::new(),
                     hud_right_trigger: TriggerState::new(),
+                    hud_prev_left_pressed: false,
+                    hud_prev_right_pressed: false,
                     hud_pointer_hand: None,
                 };
                 worker.run(rx);
@@ -382,6 +384,10 @@ struct OverlayWorker<B, F> {
     hud_left_trigger: TriggerState,
     /// 視界固定時の右手トリガー状態
     hud_right_trigger: TriggerState,
+    /// 前フレームにおける視界固定時の左手トリガー押下状態
+    hud_prev_left_pressed: bool,
+    /// 前フレームにおける視界固定時の右手トリガー押下状態
+    hud_prev_right_pressed: bool,
     /// 視界固定時に最後にボタン群を指していた手
     hud_pointer_hand: Option<HandSide>,
 }
@@ -498,6 +504,9 @@ where
                 true
             }
             WorkerCommand::SwitchActivePeer(target_id) => {
+                if self.is_head_locked() {
+                    return true;
+                }
                 let (effective_preset, _, _) =
                     self.effective_mount_state(self.last_interaction_locked);
                 let hand = effective_preset.hand_side();
@@ -685,6 +694,11 @@ where
                 self.external_conflicts.clear();
                 self.last_applied_sort_order = None;
                 self.last_interaction_locked = false;
+                self.hud_left_trigger.reset();
+                self.hud_right_trigger.reset();
+                self.hud_prev_left_pressed = false;
+                self.hud_prev_right_pressed = false;
+                self.hud_pointer_hand = None;
                 self.last_error = Some(e.to_string());
                 self.backend.disconnect();
                 let _ = self.update_diagnostics(
@@ -1226,8 +1240,19 @@ where
             (None, Some(_)) => Some(HandSide::Right),
             (None, None) => None,
         };
-        if pointing_hand.is_some() {
-            self.hud_pointer_hand = pointing_hand;
+        let prev_hand = self.hud_pointer_hand;
+        if let Some(hand) = pointing_hand {
+            if prev_hand != Some(hand) {
+                // 操作手が切り替わった直後は、新しい手の前フレーム押下状態を TouchTracker へ同期する。
+                // これにより、片手でトリガーを押し続けたまま反対手で初押しする操作が 1 回目で反応し、
+                // かつパネル外からトリガーを握ったまま掃き入れた誤押下も防止できる。
+                let prev_pressed = match hand {
+                    HandSide::Left => self.hud_prev_left_pressed,
+                    HandSide::Right => self.hud_prev_right_pressed,
+                };
+                self.touch.sync_trigger_pressed(prev_pressed);
+            }
+            self.hud_pointer_hand = Some(hand);
         }
         let hit = match pointing_hand {
             Some(HandSide::Left) => left_hit,
@@ -1250,6 +1275,8 @@ where
             visible_now,
             now,
         );
+        self.hud_prev_left_pressed = left_pressed;
+        self.hud_prev_right_pressed = right_pressed;
 
         if let Some(triggered_id) = touch_update.triggered_id.as_deref() {
             let haptic_device = match trigger_hand {
@@ -1334,6 +1361,8 @@ where
         self.trigger.reset();
         self.hud_left_trigger.reset();
         self.hud_right_trigger.reset();
+        self.hud_prev_left_pressed = false;
+        self.hud_prev_right_pressed = false;
         self.hud_pointer_hand = None;
         self.last_interaction_locked = false;
         self.last_auto_evaded = false;
@@ -1356,6 +1385,8 @@ where
         self.touch = TouchTracker::new();
         self.hud_left_trigger.reset();
         self.hud_right_trigger.reset();
+        self.hud_prev_left_pressed = false;
+        self.hud_prev_right_pressed = false;
         self.hud_pointer_hand = None;
         self.last_mount_rel_sent = None;
         self.overlay_props_dirty = true;
@@ -2351,6 +2382,8 @@ mod tests {
             last_info_pose_sent: None,
             hud_left_trigger: TriggerState::new(),
             hud_right_trigger: TriggerState::new(),
+            hud_prev_left_pressed: false,
+            hud_prev_right_pressed: false,
             hud_pointer_hand: None,
         };
         let base = worker.render_base_panel();
@@ -2644,6 +2677,122 @@ mod tests {
         worker.backend.tracking.right_trigger = 1.0;
         worker.step_frame(ms(1516));
         assert_eq!(worker.backend.haptic_devices, vec![1, 2]);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn head_locked_left_hand_first_pull_triggers_while_right_trigger_is_held() {
+        let config = head_locked_config(HudInfoPosition::Above);
+        let hmd = Mat34::from_translation(0.0, 1.5, 0.0);
+        let idle_left = Mat34::from_translation(-0.2, 1.0, -0.3);
+        let idle_right = Mat34::from_translation(0.2, 1.0, -0.3);
+        let (mut worker, test_dir) = make_test_worker(
+            "head_locked_two_hands",
+            config.clone(),
+            MockBackend::new(pointer_tracking(idle_left, idle_right)),
+        );
+        let (panel_world, w, h) = head_locked_panel(&config, &hmd, &worker.spec);
+        let aim = |u: f32, v: f32| {
+            panel_world.mul_mat(&Mat34::from_translation((u - 0.5) * w, (0.5 - v) * h, 0.5))
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        worker.step_frame(t0);
+
+        // 右手で指してトリガーを引き、そのまま右トリガーを押し続ける
+        worker.backend.tracking.right_pose = Some(aim(0.5, 0.5));
+        worker.step_frame(ms(16));
+        worker.backend.tracking.right_trigger = 1.0;
+        worker.step_frame(ms(32));
+        assert_eq!(worker.backend.haptic_devices, vec![2]);
+
+        // 右トリガーを握ったまま右手を外し、左手でボタンを指して左トリガーを引く（1 回目で押せること）
+        worker.backend.tracking.right_pose = Some(idle_right);
+        worker.backend.tracking.left_pose = Some(aim(0.5, 0.5));
+        worker.step_frame(ms(500));
+        worker.backend.tracking.left_trigger = 1.0;
+        worker.step_frame(ms(516));
+        assert_eq!(worker.backend.haptic_devices, vec![2, 1]);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn head_locked_held_trigger_swept_onto_button_does_not_trigger() {
+        let config = head_locked_config(HudInfoPosition::Above);
+        let hmd = Mat34::from_translation(0.0, 1.5, 0.0);
+        let idle_left = Mat34::from_translation(-0.2, 1.0, -0.3);
+        let idle_right = Mat34::from_translation(0.2, 1.0, -0.3);
+        let (mut worker, test_dir) = make_test_worker(
+            "head_locked_sweep",
+            config.clone(),
+            MockBackend::new(pointer_tracking(idle_left, idle_right)),
+        );
+        let (panel_world, w, h) = head_locked_panel(&config, &hmd, &worker.spec);
+        let aim = |u: f32, v: f32| {
+            panel_world.mul_mat(&Mat34::from_translation((u - 0.5) * w, (0.5 - v) * h, 0.5))
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        worker.step_frame(t0);
+
+        // パネル外で左トリガーを引いたままにする
+        worker.backend.tracking.left_trigger = 1.0;
+        worker.step_frame(ms(16));
+        assert!(worker.backend.haptic_devices.is_empty());
+
+        // 握ったままボタン上へ光線を掃き入れても誤発火しないこと
+        worker.backend.tracking.left_pose = Some(aim(0.5, 0.5));
+        worker.step_frame(ms(32));
+        assert_eq!(worker.last_hovered_id.as_deref(), Some("action"));
+        assert!(worker.backend.haptic_devices.is_empty());
+
+        // 一度離してから引き直せば正常に押下されること
+        worker.backend.tracking.left_trigger = 0.0;
+        worker.step_frame(ms(48));
+        worker.backend.tracking.left_trigger = 1.0;
+        worker.step_frame(ms(64));
+        assert_eq!(worker.backend.haptic_devices, vec![1]);
+
+        worker.coordinator.cleanup();
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn switch_active_peer_is_ignored_while_head_locked() {
+        let config = head_locked_config(HudInfoPosition::Above);
+        let tracking = pointer_tracking(
+            Mat34::from_translation(-0.2, 1.0, -0.3),
+            Mat34::from_translation(0.2, 1.0, -0.3),
+        );
+        let (mut worker, test_dir) = make_test_worker(
+            "head_locked_no_peer_switch",
+            config,
+            MockBackend::new(tracking),
+        );
+        worker.step_frame(Instant::now());
+
+        let before_active = worker.last_peer_snapshot.active_app_id.clone();
+        let before_files: Vec<_> = std::fs::read_dir(&test_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+
+        worker.handle_command(WorkerCommand::SwitchActivePeer("other-app".to_string()));
+
+        assert_eq!(worker.last_peer_snapshot.active_app_id, before_active);
+        let after_files: Vec<_> = std::fs::read_dir(&test_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert_eq!(before_files.len(), after_files.len());
 
         worker.coordinator.cleanup();
         let _ = std::fs::remove_dir_all(&test_dir);

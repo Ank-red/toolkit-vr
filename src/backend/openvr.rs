@@ -269,7 +269,7 @@ type CreateOverlayFn = unsafe extern "system" fn(
 ) -> i32;
 type DestroyOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
 type SetOverlayFlagFn =
-    unsafe extern "system" fn(ul_overlay_handle: u64, e_overlay_flag: i32, b_enabled: bool) -> i32;
+    unsafe extern "system" fn(ul_overlay_handle: u64, e_overlay_flag: i32, b_enabled: u8) -> i32;
 type SetOverlayAlphaFn = unsafe extern "system" fn(ul_overlay_handle: u64, f_alpha: f32) -> i32;
 type SetOverlaySortOrderFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, un_sort_order: u32) -> i32;
@@ -290,6 +290,7 @@ type SetOverlayInputMethodFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, e_input_method: i32) -> i32;
 type SetOverlayTextureFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, p_texture: *const VrTexture) -> i32;
+type ClearOverlayTextureFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
 type SetOverlayRawFn = unsafe extern "system" fn(
     ul_overlay_handle: u64,
     pv_buffer: *const c_void,
@@ -333,6 +334,7 @@ struct OverlaySlots {
     hide_overlay: usize,
     set_overlay_input_method: usize,
     set_overlay_texture: usize,
+    clear_overlay_texture: usize,
     set_overlay_raw: usize,
 }
 
@@ -386,6 +388,7 @@ const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
 /// - 44: `HideOverlay`
 /// - 50: `SetOverlayInputMethod`
 /// - 60: `SetOverlayTexture`
+/// - 61: `ClearOverlayTexture`
 /// - 62: `SetOverlayRaw`
 const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
     version: "FnTable:IVROverlay_028",
@@ -402,6 +405,7 @@ const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
     hide_overlay: 44,
     set_overlay_input_method: 50,
     set_overlay_texture: 60,
+    clear_overlay_texture: 61,
     set_overlay_raw: 62,
 };
 
@@ -421,6 +425,7 @@ const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
 /// - 42: `HideOverlay`
 /// - 48: `SetOverlayInputMethod`
 /// - 58: `SetOverlayTexture`
+/// - 59: `ClearOverlayTexture`
 /// - 60: `SetOverlayRaw`
 const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     version: "FnTable:IVROverlay_027",
@@ -437,6 +442,7 @@ const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     hide_overlay: 42,
     set_overlay_input_method: 48,
     set_overlay_texture: 58,
+    clear_overlay_texture: 59,
     set_overlay_raw: 60,
 };
 
@@ -473,6 +479,8 @@ struct OverlayApi {
     set_input_method: SetOverlayInputMethodFn,
     #[cfg_attr(not(windows), allow(dead_code))]
     set_texture: SetOverlayTextureFn,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    clear_texture: ClearOverlayTextureFn,
     set_raw: SetOverlayRawFn,
 }
 
@@ -568,8 +576,6 @@ unsafe impl Send for OpenVrSession {}
 
 impl Drop for OpenVrSession {
     fn drop(&mut self) {
-        // ランタイムを終了する前に、パネル用の GPU テクスチャを解放する
-        self.panel_texture = PanelTextureState::default();
         if self.info_handle != INVALID_OVERLAY_HANDLE {
             // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
             let _ = unsafe { (self.overlay.destroy_overlay)(self.info_handle) };
@@ -581,10 +587,13 @@ impl Drop for OpenVrSession {
             self.cursor_handle = INVALID_OVERLAY_HANDLE;
         }
         if self.overlay_handle != INVALID_OVERLAY_HANDLE {
-            // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
+            // SAFETY: オーバーレイ破棄前に GPU テクスチャ参照を明示解除し、続いてハンドルを破棄する。
+            let _ = unsafe { (self.overlay.clear_texture)(self.overlay_handle) };
             let _ = unsafe { (self.overlay.destroy_overlay)(self.overlay_handle) };
             self.overlay_handle = INVALID_OVERLAY_HANDLE;
         }
+        // オーバーレイ参照を解除したあと、ランタイム終了前にパネル用の GPU テクスチャを解放する
+        self.panel_texture = PanelTextureState::default();
         match &self.transport {
             RuntimeTransport::OpenVrApi { shutdown_fn, .. } => {
                 // SAFETY: `VR_InitInternal` 成功後に一度だけ終了処理を行う。
@@ -1166,12 +1175,19 @@ fn upload_via_gpu_texture(sess: &mut OpenVrSession, width: u32, height: u32, rgb
     let Some(textures) = state.textures.as_mut() else {
         return false;
     };
+    let current_size = textures.size();
+    if current_size != (0, 0) && current_size != (width, height) {
+        // SAFETY: リサイズで既存 D3D11 テクスチャを解放する前に、OpenVR 側の参照を明示解除する。
+        let _ = unsafe { (sess.overlay.clear_texture)(sess.overlay_handle) };
+    }
     let texture = match textures.write(width, height, rgba) {
         Ok(texture) => texture,
         Err(e) => {
             eprintln!(
                 "[toolkit-vr] GPU テクスチャへの書き込みに失敗したため従来方式で表示します: {e}"
             );
+            // SAFETY: D3D11 テクスチャを破棄する前に OpenVR 側の参照を解除する。
+            let _ = unsafe { (sess.overlay.clear_texture)(sess.overlay_handle) };
             state.textures = None;
             state.disabled = true;
             return false;
@@ -1188,6 +1204,8 @@ fn upload_via_gpu_texture(sess: &mut OpenVrSession, width: u32, height: u32, rgb
         eprintln!(
             "[toolkit-vr] SetOverlayTexture がエラーコード {code} を返したため従来方式で表示します"
         );
+        // SAFETY: D3D11 テクスチャを破棄する前に OpenVR 側の参照を解除する。
+        let _ = unsafe { (sess.overlay.clear_texture)(sess.overlay_handle) };
         state.textures = None;
         state.disabled = true;
         return false;
@@ -1310,7 +1328,7 @@ fn apply_overlay_flag_best_effort(
         return true;
     }
     // SAFETY: 解決・非 NULL 検証済みの FnTable `SetOverlayFlag` スロットと有効なハンドルを渡す。
-    let code = unsafe { set_flag(overlay_handle, flag, enabled) };
+    let code = unsafe { set_flag(overlay_handle, flag, u8::from(enabled)) };
     if code != 0 {
         eprintln!(
             "[toolkit-vr] SetOverlayFlag(flag={flag}, enabled={enabled}) がエラーコード {code} を返しましたが、互換ランタイム対応のため継続します"
@@ -1882,6 +1900,8 @@ where
                     )?;
                     let set_texture =
                         load_fn_slot::<SetOverlayTextureFn>(table, slots.set_overlay_texture)?;
+                    let clear_texture =
+                        load_fn_slot::<ClearOverlayTextureFn>(table, slots.clear_overlay_texture)?;
                     let set_raw = load_fn_slot::<SetOverlayRawFn>(table, slots.set_overlay_raw)?;
                     OverlayApi {
                         find_overlay,
@@ -1897,6 +1917,7 @@ where
                         hide,
                         set_input_method,
                         set_texture,
+                        clear_texture,
                         set_raw,
                     }
                 };
@@ -2422,12 +2443,17 @@ mod tests {
             OVERLAY_SLOTS_027.set_overlay_input_method + 2
         );
         assert_eq!(
+            OVERLAY_SLOTS_028.clear_overlay_texture,
+            OVERLAY_SLOTS_027.clear_overlay_texture + 2
+        );
+        assert_eq!(
             OVERLAY_SLOTS_028.set_overlay_raw,
             OVERLAY_SLOTS_027.set_overlay_raw + 2
         );
-        // SetOverlayTexture は ClearOverlayTexture を挟んで SetOverlayRaw の 2 つ手前
+        // SetOverlayTexture -> ClearOverlayTexture -> SetOverlayRaw の連番関係を確認
         for slots in [OVERLAY_SLOTS_028, OVERLAY_SLOTS_027] {
-            assert_eq!(slots.set_overlay_texture + 2, slots.set_overlay_raw);
+            assert_eq!(slots.set_overlay_texture + 1, slots.clear_overlay_texture);
+            assert_eq!(slots.clear_overlay_texture + 1, slots.set_overlay_raw);
         }
     }
 
@@ -2539,12 +2565,12 @@ mod tests {
     fn resolve_overlay_api_verifies_set_overlay_flag_slot_and_rejects_null() {
         use std::sync::Mutex;
 
-        static RECORDED_FLAGS: Mutex<Vec<(u64, i32, bool)>> = Mutex::new(Vec::new());
+        static RECORDED_FLAGS: Mutex<Vec<(u64, i32, u8)>> = Mutex::new(Vec::new());
 
         unsafe extern "system" fn stub_fn() -> i32 {
             0
         }
-        unsafe extern "system" fn mock_set_flag(handle: u64, flag: i32, enabled: bool) -> i32 {
+        unsafe extern "system" fn mock_set_flag(handle: u64, flag: i32, enabled: u8) -> i32 {
             RECORDED_FLAGS
                 .lock()
                 .expect("lock")
@@ -2570,20 +2596,16 @@ mod tests {
         // SAFETY: テスト内のモック FnTable に設定した関数ポインタを検証呼び出しする。
         unsafe {
             assert_eq!(
-                (api.set_flag)(
-                    42,
-                    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32,
-                    true
-                ),
+                (api.set_flag)(42, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32, 1),
                 0
             );
             assert_eq!(
-                (api.set_flag)(42, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true),
+                (api.set_flag)(42, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, 1),
                 0
             );
         }
         let recorded = RECORDED_FLAGS.lock().expect("lock").clone();
-        assert_eq!(recorded, vec![(42, 16_384, true), (42, 524_288, true)]);
+        assert_eq!(recorded, vec![(42, 16_384, 1), (42, 524_288, 1)]);
 
         // 2. IVROverlay_027 フォールバックでも SetOverlayFlag スロット (10) が解決されること
         let mut fntable_027: [*const c_void; 64] = [stub_fn as *const c_void; 64];
@@ -2601,13 +2623,13 @@ mod tests {
         // SAFETY: テスト内のモック FnTable に設定した関数ポインタを検証呼び出しする。
         unsafe {
             assert_eq!(
-                (api_027.set_flag)(99, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true),
+                (api_027.set_flag)(99, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, 1),
                 0
             );
         }
         assert_eq!(
             *RECORDED_FLAGS.lock().expect("lock"),
-            vec![(99, 524_288, true)]
+            vec![(99, 524_288, 1)]
         );
 
         // 3. SetOverlayFlag スロットが NULL の FnTable は検証で拒否されること
@@ -2784,9 +2806,9 @@ mod tests {
     fn set_overlay_flag_is_best_effort_on_compat_runtime_errors() {
         use std::sync::Mutex;
 
-        static CALL_LOG: Mutex<Vec<(u64, i32, bool)>> = Mutex::new(Vec::new());
+        static CALL_LOG: Mutex<Vec<(u64, i32, u8)>> = Mutex::new(Vec::new());
 
-        unsafe extern "system" fn failing_set_flag(handle: u64, flag: i32, enabled: bool) -> i32 {
+        unsafe extern "system" fn failing_set_flag(handle: u64, flag: i32, enabled: u8) -> i32 {
             CALL_LOG.lock().expect("lock").push((handle, flag, enabled));
             // ALVR / Virtual Desktop 等の未実装エラー応答を模擬
             10
@@ -2799,12 +2821,8 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                (
-                    77,
-                    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32,
-                    true
-                ),
-                (77, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, true),
+                (77, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS as i32, 1),
+                (77, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION as i32, 1),
             ]
         );
     }
