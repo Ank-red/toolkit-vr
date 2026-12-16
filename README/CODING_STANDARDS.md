@@ -1,6 +1,6 @@
 # toolkit-vr 固有コーディング規約
 
-本プロジェクト（SteamVR / OpenVR 腕時計型オーバーレイ Pure Rust クレート）に固有の設計・FFI・リソース管理ルールを定めます。
+本プロジェクト（SteamVR / OpenVR 腕時計型・視界固定 HUD オーバーレイ Pure Rust クレート）に固有の設計・FFI・リソース管理ルールを定めます。
 
 ## 適用する共通規約
 
@@ -16,11 +16,11 @@
 - `build.rs`: `bundled-font` feature 有効時に `assets/fonts/NotoSansJP-*.woff2`（または `.ttf`）を自動検出し、`toolkit_vr_has_bundled_font` cfg フラグとパス環境変数を設定する。
 - `assets/fonts/`: 同梱フォントおよびライセンスファイル（`OFL.txt`）。
 - `src/`:
-  - `backend/`: OpenVR ABI 構造体・`libloading` 動的ロード・SteamVR ランタイム検出（`openvr.rs`、`openvrpaths.vrpath` 含む）・Windows 向け Direct3D 11 テクスチャ描画（`d3d11.rs`）。
-  - `math` / `gesture`: 座標変換・腕時計チラ見ジェスチャー（ヒステリシス判定）・反対手コントローラ物理タッチ判定（デバウンス・ラッチ）。
+  - `backend/`: `openvr/`（`abi.rs` OpenVR C ABI 構造体・FnTable スロット、`discovery.rs` SteamVR ランタイム検出・安全 DLL パス検証、`mod.rs` `libloading` 動的ロードセッション）、`d3d11.rs`（Windows 向け Direct3D 11 テクスチャ共有）、`mod.rs`（`OverlayBackend` / `NullBackend`）。
+  - `math` / `gesture`: 座標変換・光線交点判定・視界固定 HUD 配置・腕時計チラ見ジェスチャー（ヒステリシス判定）・コントローラ光線ポインタ＋トリガー押下判定（デバウンス・誤発火防止）。
   - `coordinator`: `%LOCALAPPDATA%/toolkit-vr/peers/` を介した複数アプリ間の競合検知とタブ／スタック切替調整。
-  - `renderer`: `wuff`（WOFF2 デコード）＋ `fontdue` による純粋 Rust テクスチャ描画と OS フォントフォールバック。
-  - `manager`: オーバーレイライフサイクル・入力イベント配信の統合管理。
+  - `renderer/`: `mod.rs`（パネル＆視界固定 HUD レイアウト描画・PNG エンコード）、`font.rs`（`wuff` WOFF2 デコード＋`fontdue`・OS フォントフォールバック）、`canvas.rs`（2D RGBA キャンバス）。
+  - `manager/`: `mod.rs`（オーバーレイライフサイクル・手首モード）、`head_locked.rs`（視界固定 HUD 制御）、`diagnostics_log.rs`（診断ログ出力保護）、`tests.rs`（統合テスト）。
 
 ---
 

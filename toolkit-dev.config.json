@@ -1,6 +1,7 @@
 {
   "release": {
-    "changelogFile": "README/CHANGELOG.md"
+    "changelogFile": "README/CHANGELOG.md",
+    "preflightAfter": [["cargo", "test", "--no-default-features"]]
   },
   "changelog": {
     "outputFile": "README/CHANGELOG.md"

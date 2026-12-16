@@ -62,7 +62,7 @@ pub(crate) fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppIdentity {
-    /// 一意なアプリ ID（例: `"machirun-beluga"`, `"my-vr-tool"`）。
+    /// 一意なアプリ ID（例: `"my-vr-overlay"`, `"my-vr-tool"`）。
     pub app_id: String,
     /// パネルや通知に表示する正式名称。
     pub display_name: String,

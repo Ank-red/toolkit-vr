@@ -40,8 +40,8 @@
   <!-- Header -->
   <rect x="28" y="24" width="6" height="40" rx="3" fill="url(#accentGrad)"/>
   <text x="46" y="43" class="h1">toolkit-vr</text>
-  <text x="158" y="43" class="sub">SteamVR / OpenVR 腕時計型オーバーレイ Pure Rust クレート</text>
-  <text x="46" y="61" class="muted">腕時計チラ見表示 ・ 反対手物理タッチ＆ハプティクス ・ 2 階層競合回避 ・ ゼロ CMake 動的ロード</text>
+  <text x="158" y="43" class="sub">SteamVR / OpenVR 腕時計型・視界固定 HUD オーバーレイ Pure Rust クレート</text>
+  <text x="46" y="61" class="muted">腕時計チラ見＆視界固定 HUD ・ 光線ポインタ＆トリガー押下 ・ 2 階層競合回避 ・ ゼロ CMake 動的ロード</text>
 
   <!-- Right badge -->
   <rect x="748" y="26" width="184" height="30" rx="15" fill="#0f2942" stroke="#0284c7" stroke-width="1"/>
@@ -55,7 +55,7 @@
   <rect x="44" y="152" width="212" height="72" rx="10" fill="#1b2940" stroke="#0284c7" stroke-width="1"/>
   <text x="58" y="173" class="mono">PanelSpec / OverlayConfig</text>
   <text x="58" y="192" class="label">・タイトル / バッジ / ボタン定義</text>
-  <text x="58" y="210" class="label">・装着プリセット / 診断設定</text>
+  <text x="58" y="210" class="label">・手首プリセット / 視界固定 HUD</text>
 
   <rect x="44" y="240" width="212" height="68" rx="10" fill="#1b2940" stroke="#22c55e" stroke-width="1"/>
   <text x="58" y="261" class="mono" style="fill:#86efac;">OverlayEvent コールバック</text>
@@ -125,8 +125,8 @@
 
   <rect x="496" y="211" width="128" height="54" rx="9" fill="#18253a" stroke="#334155" stroke-width="1"/>
   <text x="506" y="230" class="mono">TouchTracker</text>
-  <text x="506" y="246" class="muted">反対手 UV・深度判定</text>
-  <text x="506" y="259" class="muted">ラッチ・操作中ロック</text>
+  <text x="506" y="246" class="muted">光線ポインタ＆トリガー</text>
+  <text x="506" y="259" class="muted">デバウンス・操作中ロック</text>
 
   <rect x="496" y="274" width="128" height="54" rx="9" fill="#18253a" stroke="#334155" stroke-width="1"/>
   <text x="506" y="293" class="mono">PanelRenderer</text>
@@ -155,7 +155,7 @@
   <rect x="704" y="240" width="212" height="68" rx="10" fill="#1b2940" stroke="#f59e0b" stroke-width="1"/>
   <text x="718" y="261" class="mono" style="fill:#fcd34d;">外部オーバーレイ競合回避</text>
   <text x="718" y="280" class="label">・OVR Toolkit / XSOverlay 検知</text>
-  <text x="718" y="297" class="label">・自動退避（タッチ中ワープ抑止）</text>
+  <text x="718" y="297" class="label">・自動退避（操作中ワープ抑止）</text>
 
   <rect x="704" y="324" width="212" height="68" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>
   <text x="718" y="345" class="mono">診断ログ保護 (.log / .jsonl)</text>
