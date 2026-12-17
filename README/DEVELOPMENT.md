@@ -30,17 +30,17 @@ CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）では `ubuntu-
 
 ## 3. モジュール構成
 
-| パス | 責務 |
-| :--- | :--- |
-| `build.rs` | `bundled-font` feature 有効時に `assets/fonts/NotoSansJP-*.woff2`（または `.ttf`）を検出し埋め込み用 cfg / 環境変数を設定 |
-| `src/types.rs` | 公開データ型（`OverlayConfig`, `PanelSpec`, `OverlayRuntimeStatus`, `OverlayDiagnostics`, `ColorRgba` 等）と設定値サニタイズ |
-| `src/math.rs` | OpenVR 右手座標系 `Vec3` / `Mat34`、光線とパネル面の交点判定（`world_ray_to_panel_hit`）、プリセット別マウント行列・視界固定 HUD 配置計算（`NaN` / `±Infinity` 防御） |
-| `src/gesture.rs` | 腕時計チラ見ジェスチャー（ヒステリシス・操作中ロック・非有限防御）および光線ポインタ＋トリガー押下状態機械（`TriggerState` / `TouchTracker`、デバウンス・誤発火防止） |
-| `src/renderer/` | `mod.rs`（512×640 パネル＆視界固定 HUD 描画・PNG エンコード）、`font.rs`（`wuff` WOFF2 展開＋`fontdue`・OS フォント探索・テキスト省略 `…`）、`canvas.rs`（2D RGBA ソフトウェアキャンバス） |
-| `src/coordinator.rs` | `%LOCALAPPDATA%/toolkit-vr/peers/` を用いた本クレート採用アプリ間の自動検知・アクティブ切替・肘側スタック順調停 |
-| `src/backend/` | `openvr/abi.rs`（OpenVR C ABI 構造体・FnTable スロット定義）、`openvr/discovery.rs`（`openvrpaths.vrpath` / Steam ライブラリ検出・安全 DLL パス検証）、`openvr/mod.rs`（OpenVR 動的ロードバックエンド）、`d3d11.rs`（Windows 向け Direct3D 11 テクスチャ共有）、`mod.rs`（`OverlayBackend` トレイト・`NullBackend`） |
-| `src/manager/` | `mod.rs`（60Hz バックグラウンドワーカー・手首モード・RAII 停止ガード・外部競合自動退避）、`head_locked.rs`（視界固定 HUD モード・両手光線ポインタ操作）、`diagnostics_log.rs`（診断ログ出力・ヘッダ検証・ローテーション保護）、`tests.rs`（統合テスト） |
-| `src/error.rs` | `thiserror` ベースのエラー型 `OverlayError` |
+| パス                 | 責務                                                                                                                                                                                                                                                                                                                 |
+| :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build.rs`           | `bundled-font` feature 有効時に `assets/fonts/NotoSansJP-*.woff2`（または `.ttf`）を検出し埋め込み用 cfg / 環境変数を設定                                                                                                                                                                                            |
+| `src/types.rs`       | 公開データ型（`OverlayConfig`, `PanelSpec`, `OverlayRuntimeStatus`, `OverlayDiagnostics`, `ColorRgba` 等）と設定値サニタイズ                                                                                                                                                                                         |
+| `src/math.rs`        | OpenVR 右手座標系 `Vec3` / `Mat34`、光線とパネル面の交点判定（`world_ray_to_panel_hit`）、プリセット別マウント行列・視界固定 HUD 配置計算（`NaN` / `±Infinity` 防御）                                                                                                                                                |
+| `src/gesture.rs`     | 腕時計チラ見ジェスチャー（ヒステリシス・操作中ロック・非有限防御）および光線ポインタ＋トリガー押下状態機械（`TriggerState` / `TouchTracker`、デバウンス・誤発火防止）                                                                                                                                                |
+| `src/renderer/`      | `mod.rs`（512×640 パネル＆視界固定 HUD 描画・PNG エンコード）、`font.rs`（`wuff` WOFF2 展開＋`fontdue`・OS フォント探索・テキスト省略 `…`）、`canvas.rs`（2D RGBA ソフトウェアキャンバス）                                                                                                                           |
+| `src/coordinator.rs` | `%LOCALAPPDATA%/toolkit-vr/peers/` を用いた本クレート採用アプリ間の自動検知・アクティブ切替・肘側スタック順調停                                                                                                                                                                                                      |
+| `src/backend/`       | `openvr/abi.rs`（OpenVR C ABI 構造体・FnTable スロット定義）、`openvr/discovery.rs`（`openvrpaths.vrpath` / Steam ライブラリ検出・安全 DLL パス検証）、`openvr/mod.rs`（OpenVR 動的ロードバックエンド）、`d3d11.rs`（Windows 向け Direct3D 11 テクスチャ共有）、`mod.rs`（`OverlayBackend` トレイト・`NullBackend`） |
+| `src/manager/`       | `mod.rs`（60Hz バックグラウンドワーカー・手首モード・RAII 停止ガード・外部競合自動退避）、`head_locked.rs`（視界固定 HUD モード・両手光線ポインタ操作）、`diagnostics_log.rs`（診断ログ出力・ヘッダ検証・ローテーション保護）、`tests.rs`（統合テスト）                                                              |
+| `src/error.rs`       | `thiserror` ベースのエラー型 `OverlayError`                                                                                                                                                                                                                                                                          |
 
 ---
 
