@@ -1,3 +1,5 @@
+//! オーバーレイマネージャ（起動・診断ログ・HUD・座標判定・安全停止）の単体テスト。
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
