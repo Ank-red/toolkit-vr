@@ -34,6 +34,15 @@ pub struct TrackingSnapshot {
     pub right_pointer_pose: Option<Mat34>,
 }
 
+/// パネル本体とは別に重ねて表示する補助オーバーレイのスロット。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlaySlot {
+    /// パネル上に重ねる光線カーソル専用オーバーレイ。
+    Cursor,
+    /// 視界固定時にタイトル・ステータスバッジを表示する情報欄オーバーレイ。
+    Info,
+}
+
 /// オーバーレイランタイム（SteamVR / テストモック）の共通バックエンドトレイト。
 pub trait OverlayBackend: Send {
     /// バックエンドの識別名を返す。
@@ -108,18 +117,25 @@ pub trait OverlayBackend: Send {
     /// コントローラへ短い触覚ハプティクスパルスを送る。
     fn trigger_haptic_pulse(&mut self, device_index: u32, duration_us: u16);
 
-    /// パネルの上に重ねるカーソル専用オーバーレイを作成する（既に存在する場合は再利用）。
+    /// パネル本体以外の補助オーバーレイを作成する（既に存在する場合は再利用）。
     ///
-    /// カーソルを別のオーバーレイへ分けることで、カーソルが動くたびにパネル画像全体を
-    /// 送り直さずに済む。対応しないバックエンドは `Ok(false)` を返し、その場合は
-    /// カーソルをパネル画像へ合成して表示する。
-    fn ensure_cursor_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
+    /// 対応しないバックエンドは `Ok(false)` を返す。
+    /// - [`OverlaySlot::Cursor`][]: カーソルを別オーバーレイへ分け、移動時のパネル画像再転送を避ける。
+    ///   非対応時はカーソルをパネル画像へ合成して表示する。
+    /// - [`OverlaySlot::Info`][]: 視界固定時の情報欄を表示する。非対応時は情報欄を表示しない。
+    fn ensure_slot_overlay(
+        &mut self,
+        _slot: OverlaySlot,
+        _key: &str,
+        _name: &str,
+    ) -> Result<bool, OverlayError> {
         Ok(false)
     }
 
-    /// カーソル専用オーバーレイの画像（トップダウン RGBA8888）・横幅 [m]・描画優先度を設定する。
-    fn set_cursor_appearance(
+    /// 補助オーバーレイの画像（トップダウン RGBA8888）・横幅 [m]・描画優先度を設定する。
+    fn set_slot_appearance(
         &mut self,
+        _slot: OverlaySlot,
         _width: u32,
         _height: u32,
         _rgba: &[u8],
@@ -129,37 +145,10 @@ pub trait OverlayBackend: Send {
         Ok(())
     }
 
-    /// カーソル専用オーバーレイを指定デバイスの相対姿勢へ置いて表示する。`None` で非表示にする。
-    fn set_cursor_pose(
+    /// 補助オーバーレイを指定デバイスの相対姿勢へ置いて表示する。`None` で非表示にする。
+    fn set_slot_pose(
         &mut self,
-        _device_index: u32,
-        _transform: Option<&Mat34>,
-    ) -> Result<(), OverlayError> {
-        Ok(())
-    }
-
-    /// 視界固定時の情報欄を表示する専用オーバーレイを作成する（既に存在する場合は再利用）。
-    ///
-    /// 対応しないバックエンドは `Ok(false)` を返し、その場合は情報欄を表示しない。
-    fn ensure_info_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
-        Ok(false)
-    }
-
-    /// 情報欄オーバーレイの画像（トップダウン RGBA8888）・横幅 [m]・描画優先度を設定する。
-    fn set_info_appearance(
-        &mut self,
-        _width: u32,
-        _height: u32,
-        _rgba: &[u8],
-        _width_m: f32,
-        _sort_order: u32,
-    ) -> Result<(), OverlayError> {
-        Ok(())
-    }
-
-    /// 情報欄オーバーレイを指定デバイスの相対姿勢へ置いて表示する。`None` で非表示にする。
-    fn set_info_pose(
-        &mut self,
+        _slot: OverlaySlot,
         _device_index: u32,
         _transform: Option<&Mat34>,
     ) -> Result<(), OverlayError> {
@@ -360,53 +349,46 @@ impl OverlayBackend for NullBackend {
         self.last_haptic_count = self.last_haptic_count.saturating_add(1);
     }
 
-    fn ensure_cursor_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
-        Ok(self.cursor_overlay_supported)
+    fn ensure_slot_overlay(
+        &mut self,
+        slot: OverlaySlot,
+        _key: &str,
+        _name: &str,
+    ) -> Result<bool, OverlayError> {
+        Ok(match slot {
+            OverlaySlot::Cursor => self.cursor_overlay_supported,
+            OverlaySlot::Info => self.info_overlay_supported,
+        })
     }
 
-    fn set_cursor_appearance(
+    fn set_slot_appearance(
         &mut self,
+        slot: OverlaySlot,
         _width: u32,
         _height: u32,
         _rgba: &[u8],
         _width_m: f32,
         _sort_order: u32,
     ) -> Result<(), OverlayError> {
-        self.cursor_appearance_count = self.cursor_appearance_count.saturating_add(1);
+        let count = match slot {
+            OverlaySlot::Cursor => &mut self.cursor_appearance_count,
+            OverlaySlot::Info => &mut self.info_appearance_count,
+        };
+        *count = count.saturating_add(1);
         Ok(())
     }
 
-    fn set_cursor_pose(
+    fn set_slot_pose(
         &mut self,
+        slot: OverlaySlot,
         _device_index: u32,
         transform: Option<&Mat34>,
     ) -> Result<(), OverlayError> {
-        self.cursor_visible = transform.is_some();
-        Ok(())
-    }
-
-    fn ensure_info_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
-        Ok(self.info_overlay_supported)
-    }
-
-    fn set_info_appearance(
-        &mut self,
-        _width: u32,
-        _height: u32,
-        _rgba: &[u8],
-        _width_m: f32,
-        _sort_order: u32,
-    ) -> Result<(), OverlayError> {
-        self.info_appearance_count = self.info_appearance_count.saturating_add(1);
-        Ok(())
-    }
-
-    fn set_info_pose(
-        &mut self,
-        _device_index: u32,
-        transform: Option<&Mat34>,
-    ) -> Result<(), OverlayError> {
-        self.info_visible = transform.is_some();
+        let visible = match slot {
+            OverlaySlot::Cursor => &mut self.cursor_visible,
+            OverlaySlot::Info => &mut self.info_visible,
+        };
+        *visible = transform.is_some();
         Ok(())
     }
 

@@ -2,8 +2,9 @@
 
 use std::time::Instant;
 
-use super::{DiagnosticsFrameInput, OverlayWorker, pointer_hit, pointer_ray_pose};
-use crate::backend::{HMD_DEVICE_INDEX, OverlayBackend, TrackingSnapshot};
+use super::OverlayWorker;
+use super::present::{DiagnosticsFrameInput, pointer_hit, pointer_ray_pose};
+use crate::backend::{HMD_DEVICE_INDEX, OverlayBackend, OverlaySlot, TrackingSnapshot};
 use crate::coordinator::CoordinationSnapshot;
 use crate::gesture::{TouchTracker, is_hit_in_interaction_zone};
 use crate::math::{Mat34, PanelRayHit, compute_head_locked_layout};
@@ -11,6 +12,47 @@ use crate::renderer::{
     HUD_WIDTH, PanelRenderer, RenderedPanel, hud_buttons_height, hud_info_height,
 };
 use crate::types::{HandSide, HudInfoPosition, OverlayConfig, OverlayEvent, PanelSpec};
+
+/// 左右それぞれの手に対応する状態を保持する汎用コンテナ。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct HandedState<T> {
+    left: T,
+    right: T,
+}
+
+impl<T> HandedState<T> {
+    /// 左右それぞれを `left` / `right` で初期化する。
+    pub(super) const fn new(left: T, right: T) -> Self {
+        Self { left, right }
+    }
+
+    /// 指定した手の状態への参照を返す。
+    pub(super) const fn get(&self, hand: HandSide) -> &T {
+        match hand {
+            HandSide::Left => &self.left,
+            HandSide::Right => &self.right,
+        }
+    }
+
+    /// 指定した手の状態への可変参照を返す。
+    pub(super) const fn get_mut(&mut self, hand: HandSide) -> &mut T {
+        match hand {
+            HandSide::Left => &mut self.left,
+            HandSide::Right => &mut self.right,
+        }
+    }
+
+    /// 指定した手の状態を更新する。
+    pub(super) fn set(&mut self, hand: HandSide, value: T) {
+        *self.get_mut(hand) = value;
+    }
+
+    /// 左右両方の状態へ同じ処理（リセット等）を適用する。
+    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        f(&mut self.left);
+        f(&mut self.right);
+    }
+}
 
 impl<B, F> OverlayWorker<B, F>
 where
@@ -64,63 +106,54 @@ where
         let mut touch = self.config.touch.sanitized();
         touch.ray_max_distance_m = hud.ray_max_distance_m;
 
-        let left_pressed = if tracking.left_pose.is_some_and(|p| p.is_finite()) {
-            self.hud_left_trigger.update(tracking.left_trigger)
-        } else {
-            self.hud_left_trigger.reset();
-            false
-        };
-        let right_pressed = if tracking.right_pose.is_some_and(|p| p.is_finite()) {
-            self.hud_right_trigger.update(tracking.right_trigger)
-        } else {
-            self.hud_right_trigger.reset();
-            false
-        };
+        let mut pressed = HandedState::new(false, false);
+        let mut hits: HandedState<Option<PanelRayHit>> = HandedState::new(None, None);
+        for hand in [HandSide::Left, HandSide::Right] {
+            let (pose, trigger_val) = match hand {
+                HandSide::Left => (tracking.left_pose, tracking.left_trigger),
+                HandSide::Right => (tracking.right_pose, tracking.right_trigger),
+            };
+            let is_pressed = if pose.is_some_and(|p| p.is_finite()) {
+                self.hud_triggers.get_mut(hand).update(trigger_val)
+            } else {
+                self.hud_triggers.get_mut(hand).reset();
+                false
+            };
+            pressed.set(hand, is_pressed);
 
-        let hit_for = |hand: HandSide| -> Option<PanelRayHit> {
-            if !hud.pointer_hand.allows(hand) {
-                return None;
-            }
-            let pw = panel_world?;
-            let ray = pointer_ray_pose(tracking, hand)?;
-            pointer_hit(&ray, &pw, &touch, buttons_width_m, buttons_height_m)
-                .filter(|hit| is_hit_in_interaction_zone(*hit, &touch))
-        };
-        let left_hit = hit_for(HandSide::Left);
-        let right_hit = hit_for(HandSide::Right);
+            let hit = if hud.pointer_hand.allows(hand) {
+                panel_world
+                    .zip(pointer_ray_pose(tracking, hand))
+                    .and_then(|(pw, ray)| {
+                        pointer_hit(&ray, &pw, &touch, buttons_width_m, buttons_height_m)
+                    })
+                    .filter(|h| is_hit_in_interaction_zone(*h, &touch))
+            } else {
+                None
+            };
+            hits.set(hand, hit);
+        }
 
         // 両手とも当たっている場合は直前に指していた手を優先する
-        let pointing_hand = match (left_hit, right_hit) {
+        let pointing_hand = match (*hits.get(HandSide::Left), *hits.get(HandSide::Right)) {
             (Some(_), Some(_)) => Some(self.hud_pointer_hand.unwrap_or(HandSide::Right)),
             (Some(_), None) => Some(HandSide::Left),
             (None, Some(_)) => Some(HandSide::Right),
             (None, None) => None,
         };
-        let prev_hand = self.hud_pointer_hand;
         if let Some(hand) = pointing_hand {
-            if prev_hand != Some(hand) {
+            if self.hud_pointer_hand != Some(hand) {
                 // 操作手が切り替わった直後は、新しい手の前フレーム押下状態を TouchTracker へ同期する。
                 // これにより、片手でトリガーを押し続けたまま反対手で初押しする操作が 1 回目で反応し、
                 // かつパネル外からトリガーを握ったまま掃き入れた誤押下も防止できる。
-                let prev_pressed = match hand {
-                    HandSide::Left => self.hud_prev_left_pressed,
-                    HandSide::Right => self.hud_prev_right_pressed,
-                };
-                self.touch.sync_trigger_pressed(prev_pressed);
+                self.touch
+                    .sync_trigger_pressed(*self.hud_prev_pressed.get(hand));
             }
             self.hud_pointer_hand = Some(hand);
         }
-        let hit = match pointing_hand {
-            Some(HandSide::Left) => left_hit,
-            Some(HandSide::Right) => right_hit,
-            None => None,
-        };
+        let hit = pointing_hand.and_then(|hand| *hits.get(hand));
         let trigger_hand = pointing_hand.or(self.hud_pointer_hand);
-        let trigger_pressed = match trigger_hand {
-            Some(HandSide::Left) => left_pressed,
-            Some(HandSide::Right) => right_pressed,
-            None => false,
-        };
+        let trigger_pressed = trigger_hand.is_some_and(|hand| *pressed.get(hand));
 
         let visible_now = true;
         let touch_update = self.touch.update(
@@ -131,8 +164,7 @@ where
             visible_now,
             now,
         );
-        self.hud_prev_left_pressed = left_pressed;
-        self.hud_prev_right_pressed = right_pressed;
+        self.hud_prev_pressed = pressed;
 
         if let Some(triggered_id) = touch_update.triggered_id.as_deref() {
             let haptic_device = match trigger_hand {
@@ -215,11 +247,7 @@ where
         self.visibility.reset();
         self.touch = TouchTracker::new();
         self.trigger.reset();
-        self.hud_left_trigger.reset();
-        self.hud_right_trigger.reset();
-        self.hud_prev_left_pressed = false;
-        self.hud_prev_right_pressed = false;
-        self.hud_pointer_hand = None;
+        self.reset_hud_hand_state();
         self.last_interaction_locked = false;
         self.last_auto_evaded = false;
         self.last_effective_mount_preset = self.config.mount_preset;
@@ -233,21 +261,27 @@ where
     /// 視界固定から手首へ戻したときの後始末。情報欄を隠し、手首用の設定を送り直させる。
     pub(super) fn leave_head_locked(&mut self) {
         if self.last_info_pose_sent.is_some() {
-            match self.backend.set_info_pose(HMD_DEVICE_INDEX, None) {
+            match self
+                .backend
+                .set_slot_pose(OverlaySlot::Info, HMD_DEVICE_INDEX, None)
+            {
                 Ok(()) => self.last_info_pose_sent = None,
                 Err(e) => self.last_error = Some(e.to_string()),
             }
         }
         self.touch = TouchTracker::new();
-        self.hud_left_trigger.reset();
-        self.hud_right_trigger.reset();
-        self.hud_prev_left_pressed = false;
-        self.hud_prev_right_pressed = false;
-        self.hud_pointer_hand = None;
+        self.reset_hud_hand_state();
         self.last_mount_rel_sent = None;
         self.overlay_props_dirty = true;
         self.panel_dirty = true;
         self.hud_active = false;
+    }
+
+    /// 視界固定時の左右コントローラ入力状態をリセットする。
+    pub(super) fn reset_hud_hand_state(&mut self) {
+        self.hud_triggers.for_each_mut(|t| t.reset());
+        self.hud_prev_pressed = HandedState::new(false, false);
+        self.hud_pointer_hand = None;
     }
 
     /// 視界固定時の情報欄オーバーレイを作成し、画像と HMD 基準姿勢を反映する。
@@ -263,7 +297,10 @@ where
         if self.info_overlay_ready.is_none() {
             let key = format!("toolkit-vr.{}.info", self.identity.app_id);
             let name = format!("{} info", self.identity.display_name);
-            let ready = match self.backend.ensure_info_overlay(&key, &name) {
+            let ready = match self
+                .backend
+                .ensure_slot_overlay(OverlaySlot::Info, &key, &name)
+            {
                 Ok(ready) => ready,
                 Err(e) => {
                     error = Some(e.to_string());
@@ -278,7 +315,10 @@ where
 
         let Some(rel) = rel else {
             if self.last_info_pose_sent.is_some() {
-                match self.backend.set_info_pose(HMD_DEVICE_INDEX, None) {
+                match self
+                    .backend
+                    .set_slot_pose(OverlaySlot::Info, HMD_DEVICE_INDEX, None)
+                {
                     Ok(()) => self.last_info_pose_sent = None,
                     Err(e) => return Some(e.to_string()),
                 }
@@ -288,7 +328,8 @@ where
 
         if self.info_dirty {
             let info = self.renderer.render_hud_info(&self.spec, alpha);
-            match self.backend.set_info_appearance(
+            match self.backend.set_slot_appearance(
+                OverlaySlot::Info,
                 info.width,
                 info.height,
                 &info.rgba,
@@ -300,7 +341,10 @@ where
             }
         }
         if self.last_info_pose_sent != Some(rel) {
-            match self.backend.set_info_pose(HMD_DEVICE_INDEX, Some(&rel)) {
+            match self
+                .backend
+                .set_slot_pose(OverlaySlot::Info, HMD_DEVICE_INDEX, Some(&rel))
+            {
                 Ok(()) => self.last_info_pose_sent = Some(rel),
                 Err(e) => return Some(e.to_string()),
             }
