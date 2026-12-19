@@ -2,13 +2,19 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-use super::diagnostics_log::MAX_DIAGNOSTICS_LOG_BYTES;
+use super::diagnostics_log::{MAX_DIAGNOSTICS_LOG_BYTES, append_diagnostics_log};
+use super::present::{peers_differ_visibly, pointer_hit, pointer_ray_pose};
 use super::*;
-use crate::backend::{HMD_DEVICE_INDEX, NullBackend, TrackingSnapshot};
-use crate::math::{Mat34, compute_head_locked_layout};
-use crate::renderer::{HUD_WIDTH, hud_buttons_height, hud_info_height};
+use crate::backend::{
+    HMD_DEVICE_INDEX, NullBackend, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
+    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
+};
+use crate::error::OverlayError;
+use crate::math::{Mat34, Vec3, compute_head_locked_layout};
+use crate::renderer::{HUD_WIDTH, RenderContext, hud_buttons_height, hud_info_height};
 use crate::types::{
-    ButtonStyle, CustomOffset, HudInfoPosition, MountPreset, OverlayButton, StatusBadge,
+    ButtonStyle, CustomOffset, HudInfoPosition, MountPreset, OverlayButton, PeerInfo,
+    PoseDiagnostics, StatusBadge,
 };
 
 #[test]
@@ -255,49 +261,44 @@ impl OverlayBackend for MockBackend {
         self.haptic_devices.push(device_index);
     }
 
-    fn ensure_info_overlay(&mut self, _key: &str, _name: &str) -> Result<bool, OverlayError> {
-        Ok(self.info_supported)
+    fn ensure_slot_overlay(
+        &mut self,
+        slot: OverlaySlot,
+        _key: &str,
+        _name: &str,
+    ) -> Result<bool, OverlayError> {
+        Ok(match slot {
+            OverlaySlot::Cursor => false,
+            OverlaySlot::Info => self.info_supported,
+        })
     }
 
-    fn set_info_appearance(
+    fn set_slot_appearance(
         &mut self,
+        slot: OverlaySlot,
         _width: u32,
         _height: u32,
         _rgba: &[u8],
         _width_m: f32,
         _sort_order: u32,
     ) -> Result<(), OverlayError> {
-        self.info_appearance_calls += 1;
+        match slot {
+            OverlaySlot::Cursor => self.cursor_appearance_calls += 1,
+            OverlaySlot::Info => self.info_appearance_calls += 1,
+        }
         Ok(())
     }
 
-    fn set_info_pose(
+    fn set_slot_pose(
         &mut self,
+        slot: OverlaySlot,
         _device_index: u32,
         transform: Option<&Mat34>,
     ) -> Result<(), OverlayError> {
-        self.info_pose = transform.copied();
-        Ok(())
-    }
-
-    fn set_cursor_appearance(
-        &mut self,
-        _width: u32,
-        _height: u32,
-        _rgba: &[u8],
-        _width_m: f32,
-        _sort_order: u32,
-    ) -> Result<(), OverlayError> {
-        self.cursor_appearance_calls += 1;
-        Ok(())
-    }
-
-    fn set_cursor_pose(
-        &mut self,
-        _device_index: u32,
-        transform: Option<&Mat34>,
-    ) -> Result<(), OverlayError> {
-        self.cursor_visible = transform.is_some();
+        match slot {
+            OverlaySlot::Cursor => self.cursor_visible = transform.is_some(),
+            OverlaySlot::Info => self.info_pose = transform.copied(),
+        }
         Ok(())
     }
 
@@ -412,10 +413,8 @@ fn make_test_worker(
         info_overlay_ready: None,
         info_dirty: true,
         last_info_pose_sent: None,
-        hud_left_trigger: TriggerState::new(),
-        hud_right_trigger: TriggerState::new(),
-        hud_prev_left_pressed: false,
-        hud_prev_right_pressed: false,
+        hud_triggers: HandedState::new(TriggerState::new(), TriggerState::new()),
+        hud_prev_pressed: HandedState::new(false, false),
         hud_pointer_hand: None,
     };
     let base = worker.render_base_panel();

@@ -17,8 +17,8 @@ pub mod renderer;
 pub mod types;
 
 pub use backend::{
-    NullBackend, OverlayBackend, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
-    VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
+    NullBackend, OverlayBackend, OverlaySlot, TrackingSnapshot,
+    VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
 };
 pub use error::OverlayError;
 pub use manager::{VrOverlayHandle, VrOverlayManager};
