@@ -7,6 +7,7 @@
 mod canvas;
 mod font;
 mod hud;
+mod image_layout;
 
 pub use hud::{HUD_MAX_BADGES, HUD_MAX_BUTTONS, HUD_WIDTH, hud_buttons_height, hud_info_height};
 
@@ -25,7 +26,8 @@ use hud::HUD_BUTTON_GAP;
 use crate::error::OverlayError;
 use crate::gesture::TouchTarget;
 use crate::types::{
-    BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, MountPreset, PanelSpec, PeerInfo,
+    BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, MountPreset, OverlayButton, PanelSpec,
+    PeerInfo,
 };
 
 /// オーバーレイパネル横解像度 [px]。
@@ -154,30 +156,35 @@ impl PanelRenderer {
             cursor_y += 54;
         }
 
-        // 2. ヘッダー帯
-        self.draw_header(&mut canvas, ctx, accent, cursor_y);
-        cursor_y += 66;
+        // 2. 画像スロット有効時はコンパクトヘッダー・ミニマップ優先レイアウトへ切り替え
+        if let Some(image) = ctx.spec.image.as_ref().filter(|img| img.is_valid()) {
+            self.render_wrist_with_image(&mut canvas, ctx, accent, image, cursor_y, &mut targets);
+        } else {
+            // ヘッダー帯
+            self.draw_header(&mut canvas, ctx, accent, cursor_y);
+            cursor_y += 66;
 
-        // 区切り線
-        canvas.fill_rect(24, cursor_y, 464, 1, ColorRgba::rgba(148, 163, 184, 55));
-        cursor_y += 12;
+            // 区切り線
+            canvas.fill_rect(24, cursor_y, 464, 1, ColorRgba::rgba(148, 163, 184, 55));
+            cursor_y += 12;
 
-        // 3. ステータスバッジグリッド（2 列構成、最大 6 件）
-        if !ctx.spec.badges.is_empty() {
-            let rows = self.draw_badges(&mut canvas, ctx, cursor_y);
-            cursor_y += rows * 56 + 6;
+            // ステータスバッジグリッド（2 列構成、最大 6 件）
+            if !ctx.spec.badges.is_empty() {
+                let rows = self.draw_badges(&mut canvas, ctx, cursor_y);
+                cursor_y += rows * 56 + 6;
+            }
+
+            // アクションボタン群（下部システムバー上端まで均等配置）
+            let available_h = (BOTTOM_BAR_Y - BUTTON_BOTTOM_MARGIN - cursor_y).max(0);
+            self.draw_buttons(
+                &mut canvas,
+                ctx,
+                accent,
+                cursor_y,
+                available_h,
+                &mut targets,
+            );
         }
-
-        // 4. アクションボタン群（下部システムバー上端まで均等配置）
-        let available_h = (BOTTOM_BAR_Y - BUTTON_BOTTOM_MARGIN - cursor_y).max(0);
-        self.draw_buttons(
-            &mut canvas,
-            ctx,
-            accent,
-            cursor_y,
-            available_h,
-            &mut targets,
-        );
 
         // 5. 下部システムバー（装着プリセット切替 + 外部競合/状態表示）
         self.draw_bottom_bar(&mut canvas, ctx, BOTTOM_BAR_Y, &mut targets);
@@ -444,19 +451,7 @@ impl PanelRenderer {
         let count = buttons.len().min(5);
         let count_i32 = count as i32;
         let gaps = count_i32 - 1;
-        let mut gap = if gaps > 0 { 10 } else { 0 };
-        if gaps > 0 {
-            for (candidate_gap, min_btn_h) in [(10, 48), (6, 36), (4, 24), (2, 12), (0, 1)] {
-                gap = candidate_gap;
-                let h = (available_h - candidate_gap * gaps) / count_i32;
-                if h >= min_btn_h {
-                    break;
-                }
-            }
-            while gap > 0 && gap * gaps >= available_h {
-                gap -= 1;
-            }
-        }
+        let gap = image_layout::choose_button_gap(available_h, count_i32, gaps);
         let raw_h = (available_h - gap * gaps) / count_i32;
         let btn_h = raw_h.min(82);
         if btn_h <= 0 {
@@ -474,45 +469,13 @@ impl PanelRenderer {
             let x = 24;
             let y = start_y + i as i32 * (btn_h + gap);
             let is_hovered = btn.enabled && ctx.hovered_id == Some(btn.id.as_str());
-
-            let base_col = button_style_color(btn.style, accent);
-            let bg = if !btn.enabled {
-                ColorRgba::rgba(30, 41, 59, 150)
-            } else if btn.active {
-                ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 245)
-            } else if is_hovered {
-                mix_color(base_col, ColorRgba::rgb(255, 255, 255), 0.16, 230)
-            } else {
-                ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 185)
-            };
+            let (bg, border_w, border, indicator_col, text_col) =
+                button_card_palette(btn, accent, is_hovered);
 
             canvas.fill_rounded_rect(x, y, btn_w, btn_h, radius, bg);
-
-            let border = if is_hovered {
-                ColorRgba::rgb(224, 242, 254)
-            } else if btn.active {
-                ColorRgba::rgba(255, 255, 255, 190)
-            } else {
-                ColorRgba::rgba(255, 255, 255, 55)
-            };
-            let border_w = if is_hovered { 3 } else { 1 };
             canvas.stroke_rounded_rect(x, y, btn_w, btn_h, radius, border_w, border);
-
             // 左側の状態インジケータドット
-            let indicator_col = if !btn.enabled {
-                ColorRgba::rgba(100, 116, 139, 180)
-            } else if btn.active {
-                ColorRgba::rgb(134, 239, 172)
-            } else {
-                ColorRgba::rgba(226, 232, 240, 170)
-            };
             canvas.fill_circle(x + 22, y + btn_h / 2, dot_r, indicator_col);
-
-            let text_col = if btn.enabled {
-                ColorRgba::rgb(248, 250, 252)
-            } else {
-                ColorRgba::rgb(148, 163, 184)
-            };
 
             if let Some(sub) = btn.sub_label.as_deref()
                 && btn_h >= 38
@@ -728,6 +691,45 @@ fn button_style_color(style: ButtonStyle, accent: ColorRgba) -> ColorRgba {
         ButtonStyle::Warning => ColorRgba::rgb(180, 83, 9),
         ButtonStyle::Danger => ColorRgba::rgb(185, 28, 28),
     }
+}
+
+/// ボタンスタイルと状態に応じた背景色・枠線・ドット色・文字色を返す。
+pub(super) fn button_card_palette(
+    btn: &OverlayButton,
+    accent: ColorRgba,
+    is_hovered: bool,
+) -> (ColorRgba, i32, ColorRgba, ColorRgba, ColorRgba) {
+    let base_col = button_style_color(btn.style, accent);
+    let bg = if !btn.enabled {
+        ColorRgba::rgba(30, 41, 59, 150)
+    } else if btn.active {
+        ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 245)
+    } else if is_hovered {
+        mix_color(base_col, ColorRgba::rgb(255, 255, 255), 0.16, 230)
+    } else {
+        ColorRgba::rgba(base_col.r, base_col.g, base_col.b, 185)
+    };
+    let border = if is_hovered {
+        ColorRgba::rgb(224, 242, 254)
+    } else if btn.active {
+        ColorRgba::rgba(255, 255, 255, 190)
+    } else {
+        ColorRgba::rgba(255, 255, 255, 55)
+    };
+    let border_w = if is_hovered { 3 } else { 1 };
+    let indicator_col = if !btn.enabled {
+        ColorRgba::rgba(100, 116, 139, 180)
+    } else if btn.active {
+        ColorRgba::rgb(134, 239, 172)
+    } else {
+        ColorRgba::rgba(226, 232, 240, 170)
+    };
+    let text_col = if btn.enabled {
+        ColorRgba::rgb(248, 250, 252)
+    } else {
+        ColorRgba::rgb(148, 163, 184)
+    };
+    (bg, border_w, border, indicator_col, text_col)
 }
 
 /// 2 色を比率 `t` で補間する。

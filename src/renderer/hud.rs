@@ -22,6 +22,16 @@ const HUD_INFO_PAD: i32 = 20;
 const HUD_INFO_ROW_HEIGHT: i32 = 80;
 /// 視界固定時の情報欄のバッジ行間の余白 [px]。
 const HUD_INFO_ROW_GAP: i32 = 10;
+/// 視界固定時の情報欄の各セクション間の余白 [px]。
+const HUD_INFO_SECTION_GAP: i32 = 14;
+/// 視界固定時の情報欄に表示する画像の横幅 [px]。
+pub(super) const HUD_INFO_IMAGE_WIDTH: i32 = 472;
+/// 視界固定時の情報欄に表示する画像の最小高さ [px]。
+pub(super) const HUD_INFO_IMAGE_MIN_HEIGHT: i32 = 220;
+/// 視界固定時の情報欄に表示する画像の最大高さ [px]。
+pub(super) const HUD_INFO_IMAGE_MAX_HEIGHT: i32 = 360;
+/// 視界固定時の情報欄に表示するフッター補足行の高さ [px]。
+const HUD_INFO_FOOTER_HEIGHT: i32 = 34;
 
 /// 視界固定時のボタン群画像の高さ [px] を返す（ボタンが無い場合も 1 個分の高さを確保する）。
 pub fn hud_buttons_height(spec: &PanelSpec) -> u32 {
@@ -38,15 +48,50 @@ fn hud_info_header_height(spec: &PanelSpec) -> i32 {
     }
 }
 
+/// 視界固定時の情報欄に埋め込む画像枠の高さ [px]（アスペクト比から `220..=360` へ制限）。
+fn hud_info_image_height(spec: &PanelSpec) -> i32 {
+    let Some(image) = spec.image.as_ref().filter(|img| img.is_valid()) else {
+        return 0;
+    };
+    let scaled = (HUD_INFO_IMAGE_WIDTH as f32 * image.height as f32 / image.width as f32).round();
+    if !scaled.is_finite() {
+        return HUD_INFO_IMAGE_MIN_HEIGHT;
+    }
+    (scaled as i32).clamp(HUD_INFO_IMAGE_MIN_HEIGHT, HUD_INFO_IMAGE_MAX_HEIGHT)
+}
+
+/// 視界固定時の情報欄に表示するフッター補足文字列を返す。
+fn hud_info_footer_text(spec: &PanelSpec) -> Option<&str> {
+    spec.footer_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// 視界固定時の情報欄画像の高さ [px] を返す。
 pub fn hud_info_height(spec: &PanelSpec) -> u32 {
     let rows = spec.badges.len().min(HUD_MAX_BADGES).div_ceil(2) as i32;
     let badges_h = if rows > 0 {
-        14 + rows * HUD_INFO_ROW_HEIGHT + (rows - 1) * HUD_INFO_ROW_GAP
+        HUD_INFO_SECTION_GAP + rows * HUD_INFO_ROW_HEIGHT + (rows - 1) * HUD_INFO_ROW_GAP
     } else {
         0
     };
-    (HUD_INFO_PAD * 2 + hud_info_header_height(spec) + badges_h) as u32
+    let img_h = hud_info_image_height(spec);
+    let image_section_h = if img_h > 0 {
+        HUD_INFO_SECTION_GAP + img_h
+    } else {
+        0
+    };
+    let footer_section_h = if hud_info_footer_text(spec).is_some() {
+        HUD_INFO_SECTION_GAP + HUD_INFO_FOOTER_HEIGHT
+    } else {
+        0
+    };
+    (HUD_INFO_PAD * 2
+        + hud_info_header_height(spec)
+        + badges_h
+        + image_section_h
+        + footer_section_h) as u32
 }
 
 /// 視界固定時の画像（横幅 [`HUD_WIDTH`]・高さ `height`）上の矩形を UV タッチターゲットへ変換する。
@@ -197,9 +242,9 @@ impl PanelRenderer {
         }
     }
 
-    /// 視界固定時の情報欄（タイトル・サブタイトル・ステータスバッジ）を描画する。
+    /// 視界固定時の情報欄（タイトル・サブタイトル・ステータスバッジ・画像・フッター）を描画する。
     ///
-    /// 画像の高さはバッジの数に合わせて決まり（横幅は [`HUD_WIDTH`]）、
+    /// 画像の高さはバッジ・画像・フッターの有無に合わせて決まり（横幅は [`HUD_WIDTH`]）、
     /// 全体を `alpha` の不透明度で描く。
     pub fn render_hud_info(&self, spec: &PanelSpec, alpha: f32) -> RenderedPanel {
         let accent =
@@ -253,32 +298,78 @@ impl PanelRenderer {
             );
         }
 
-        let start_y = pad + header_h + 14;
-        let col_w = (width - pad * 2 - 10) / 2;
-        for (i, badge) in spec.badges.iter().take(count).enumerate() {
-            let col = (i % 2) as i32;
-            let row = (i / 2) as i32;
-            let x = pad + col * (col_w + 10);
-            let y = start_y + row * (row_h + row_gap);
-            canvas.fill_rounded_rect(x, y, col_w, row_h, 12, ColorRgba::rgba(24, 34, 52, 235));
-            canvas.fill_circle(x + 16, y + 20, 6, badge_tone_color(badge.tone));
-            self.draw_text(
-                &mut canvas,
-                &badge.label,
-                x + 30,
-                y + 9,
-                18.0,
-                (col_w - 40) as f32,
-                ColorRgba::rgb(148, 163, 184),
+        let mut cursor_y = pad + header_h;
+        if count > 0 {
+            cursor_y += HUD_INFO_SECTION_GAP;
+            let col_w = (width - pad * 2 - 10) / 2;
+            for (i, badge) in spec.badges.iter().take(count).enumerate() {
+                let col = (i % 2) as i32;
+                let row = (i / 2) as i32;
+                let x = pad + col * (col_w + 10);
+                let y = cursor_y + row * (row_h + row_gap);
+                canvas.fill_rounded_rect(x, y, col_w, row_h, 12, ColorRgba::rgba(24, 34, 52, 235));
+                canvas.fill_circle(x + 16, y + 20, 6, badge_tone_color(badge.tone));
+                self.draw_text(
+                    &mut canvas,
+                    &badge.label,
+                    x + 30,
+                    y + 9,
+                    18.0,
+                    (col_w - 40) as f32,
+                    ColorRgba::rgb(148, 163, 184),
+                );
+                self.draw_text(
+                    &mut canvas,
+                    &badge.value,
+                    x + 14,
+                    y + 36,
+                    30.0,
+                    (col_w - 24) as f32,
+                    ColorRgba::rgb(241, 245, 249),
+                );
+            }
+            let rows = count.div_ceil(2) as i32;
+            cursor_y += rows * row_h + (rows - 1) * row_gap;
+        }
+
+        if let Some(image) = spec.image.as_ref().filter(|img| img.is_valid()) {
+            let img_h = hud_info_image_height(spec);
+            if img_h > 0 {
+                cursor_y += HUD_INFO_SECTION_GAP;
+                let border_col = ColorRgba::rgba(accent.r, accent.g, accent.b, 170);
+                self.draw_panel_image_slot(
+                    &mut canvas,
+                    image,
+                    pad,
+                    cursor_y,
+                    HUD_INFO_IMAGE_WIDTH,
+                    img_h,
+                    14,
+                    border_col,
+                    18.0,
+                );
+                cursor_y += img_h;
+            }
+        }
+
+        if let Some(footer) = hud_info_footer_text(spec) {
+            cursor_y += HUD_INFO_SECTION_GAP;
+            canvas.fill_rounded_rect(
+                pad,
+                cursor_y,
+                HUD_INFO_IMAGE_WIDTH,
+                HUD_INFO_FOOTER_HEIGHT,
+                10,
+                ColorRgba::rgba(24, 34, 52, 220),
             );
             self.draw_text(
                 &mut canvas,
-                &badge.value,
-                x + 14,
-                y + 36,
-                30.0,
-                (col_w - 24) as f32,
-                ColorRgba::rgb(241, 245, 249),
+                footer,
+                pad + 12,
+                cursor_y + 8,
+                17.0,
+                (HUD_INFO_IMAGE_WIDTH - 24) as f32,
+                ColorRgba::rgb(226, 232, 240),
             );
         }
 
@@ -299,6 +390,7 @@ impl PanelRenderer {
 
     /// 視界固定時のボタン群と情報欄を、設定した位置関係どおりに 1 枚へ並べたプレビュー画像を返す。
     ///
+    /// ボタン群が空（ターゲット 0 件）かつ情報欄がある場合は情報欄単体を返す。
     /// 情報欄を反対側に置く設定では左右に並べ、上下に置く設定では縦に並べる。
     pub fn compose_hud_preview(
         &self,
@@ -316,6 +408,14 @@ impl PanelRenderer {
                 targets: Vec::new(),
             };
         };
+        if buttons.targets.is_empty() {
+            return RenderedPanel {
+                width: info.width,
+                height: info.height,
+                rgba: info.rgba.clone(),
+                targets: Vec::new(),
+            };
+        }
         let (width, height, buttons_at, info_at) = match info_position {
             HudInfoPosition::Above => (
                 buttons.width.max(info.width),

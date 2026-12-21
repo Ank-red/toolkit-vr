@@ -249,3 +249,113 @@ fn partial_json_deserializes_with_defaults_for_config_structs() {
         defaults.touch.haptic_pulse_us
     );
 }
+
+fn encode_test_png(
+    width: u32,
+    height: u32,
+    color_type: png::ColorType,
+    data: &[u8],
+    palette: Option<&[u8]>,
+    trns: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        if let Some(plte) = palette {
+            encoder.set_palette(plte.to_vec());
+        }
+        if let Some(alpha) = trns {
+            encoder.set_trns(alpha.to_vec());
+        }
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(data).expect("png data");
+    }
+    out
+}
+
+#[test]
+fn panel_image_from_png_decodes_rgb_rgba_indexed_grayscale_and_gray_alpha() {
+    // RGB -> RGBA (alpha=255)
+    let rgb_png = encode_test_png(
+        2,
+        1,
+        png::ColorType::Rgb,
+        &[10, 20, 30, 40, 50, 60],
+        None,
+        None,
+    );
+    let rgb_img = PanelImage::from_png_bytes(&rgb_png, Some("次の案内".to_string())).expect("rgb");
+    assert_eq!((rgb_img.width, rgb_img.height), (2, 1));
+    assert_eq!(rgb_img.caption.as_deref(), Some("次の案内"));
+    assert_eq!(rgb_img.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+    // RGBA -> RGBA
+    let rgba_png = encode_test_png(1, 1, png::ColorType::Rgba, &[12, 34, 56, 128], None, None);
+    let rgba_img = PanelImage::from_png_bytes(&rgba_png, None).expect("rgba");
+    assert_eq!(rgba_img.rgba, vec![12, 34, 56, 128]);
+    assert!(rgba_img.caption.is_none());
+
+    // Indexed + tRNS -> RGBA
+    let indexed_png = encode_test_png(
+        2,
+        1,
+        png::ColorType::Indexed,
+        &[0, 1],
+        Some(&[200, 10, 20, 30, 40, 220]),
+        Some(&[255, 100]),
+    );
+    let indexed_img = PanelImage::from_png_bytes(&indexed_png, None).expect("indexed");
+    assert_eq!(indexed_img.rgba, vec![200, 10, 20, 255, 30, 40, 220, 100]);
+
+    // Grayscale -> RGBA
+    let gray_png = encode_test_png(2, 1, png::ColorType::Grayscale, &[0, 180], None, None);
+    let gray_img = PanelImage::from_png_bytes(&gray_png, None).expect("gray");
+    assert_eq!(gray_img.rgba, vec![0, 0, 0, 255, 180, 180, 180, 255]);
+
+    // GrayscaleAlpha -> RGBA
+    let ga_png = encode_test_png(1, 1, png::ColorType::GrayscaleAlpha, &[90, 200], None, None);
+    let ga_img = PanelImage::from_png_bytes(&ga_png, None).expect("gray alpha");
+    assert_eq!(ga_img.rgba, vec![90, 90, 90, 200]);
+}
+
+#[test]
+fn panel_image_from_png_rejects_invalid_bytes_and_oversized_dimensions() {
+    assert!(PanelImage::from_png_bytes(&[], None).is_err());
+    assert!(PanelImage::from_png_bytes(b"not a png", None).is_err());
+
+    let wide = vec![0_u8; (MAX_PANEL_IMAGE_DIM + 1) as usize * 3];
+    let oversized_w = encode_test_png(
+        MAX_PANEL_IMAGE_DIM + 1,
+        1,
+        png::ColorType::Rgb,
+        &wide,
+        None,
+        None,
+    );
+    assert!(PanelImage::from_png_bytes(&oversized_w, None).is_err());
+
+    let tall = vec![0_u8; (MAX_PANEL_IMAGE_DIM + 1) as usize * 3];
+    let oversized_h = encode_test_png(
+        1,
+        MAX_PANEL_IMAGE_DIM + 1,
+        png::ColorType::Rgb,
+        &tall,
+        None,
+        None,
+    );
+    assert!(PanelImage::from_png_bytes(&oversized_h, None).is_err());
+
+    // image フィールドのない旧 JSON の PanelSpec が互換デシリアライズできること
+    let legacy_spec_json = r##"{
+        "title": "Demo",
+        "subtitle": "Sub",
+        "accentHex": "#006494",
+        "badges": [],
+        "buttons": [],
+        "footerNote": null
+    }"##;
+    let parsed: PanelSpec = serde_json::from_str(legacy_spec_json).expect("legacy spec");
+    assert!(parsed.image.is_none());
+}

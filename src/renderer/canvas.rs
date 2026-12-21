@@ -1,7 +1,10 @@
 //! 軽量 2D RGBA ソフトウェアキャンバス。
 
 use super::RenderedPanel;
-use crate::types::ColorRgba;
+use crate::types::{ColorRgba, PanelImage};
+
+/// 画像スロットの余白領域背景色（`#0b1220`）。
+pub(super) const IMAGE_BG_COLOR: ColorRgba = ColorRgba::rgb(11, 18, 32);
 
 /// 軽量 2D RGBA ソフトウェアキャンバス。
 pub(super) struct Canvas {
@@ -183,6 +186,180 @@ impl Canvas {
             }
         }
     }
+
+    /// 角丸クリップ・背景 `#0b1220`・アスペクト比維持補間・1px 枠線付きでパネル画像を描画する。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_panel_image(
+        &mut self,
+        img: &PanelImage,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        border_color: ColorRgba,
+    ) {
+        if w <= 0 || h <= 0 || !img.is_valid() {
+            return;
+        }
+        let clamped_r = radius.min(w / 2).min(h / 2).max(0);
+        self.fill_rounded_rect(x, y, w, h, clamped_r, IMAGE_BG_COLOR);
+
+        let src_w = img.width as f32;
+        let src_h = img.height as f32;
+        let scale = (w as f32 / src_w).min(h as f32 / src_h);
+        let draw_w = ((src_w * scale).round() as i32).clamp(1, w);
+        let draw_h = ((src_h * scale).round() as i32).clamp(1, h);
+        let draw_x = x + (w - draw_w) / 2;
+        let draw_y = y + (h - draw_h) / 2;
+
+        let step_x = src_w / draw_w as f32;
+        let step_y = src_h / draw_h as f32;
+        let use_box_filter = step_x > 1.05 || step_y > 1.05;
+
+        for dy in 0..draw_h {
+            let py = draw_y + dy;
+            let ly = py - y;
+            for dx in 0..draw_w {
+                let px = draw_x + dx;
+                let lx = px - x;
+                if !inside_rounded_rect(lx, ly, w, h, clamped_r) {
+                    continue;
+                }
+                let sample = if use_box_filter {
+                    sample_box_area(
+                        img,
+                        dx as f32 * step_x,
+                        dy as f32 * step_y,
+                        (dx + 1) as f32 * step_x,
+                        (dy + 1) as f32 * step_y,
+                    )
+                } else {
+                    sample_bilinear(
+                        img,
+                        (dx as f32 + 0.5) * step_x - 0.5,
+                        (dy as f32 + 0.5) * step_y - 0.5,
+                    )
+                };
+                self.blend_pixel(px, py, sample);
+            }
+        }
+
+        self.stroke_rounded_rect(x, y, w, h, clamped_r, 1, border_color);
+    }
+
+    /// 角丸矩形の上部帯だけを角丸クリップ付きで塗りつぶす（画像キャプション背景用）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_top_band_rounded(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        band_h: i32,
+        color: ColorRgba,
+    ) {
+        if w <= 0 || h <= 0 || band_h <= 0 {
+            return;
+        }
+        let clamped_r = radius.min(w / 2).min(h / 2).max(0);
+        let draw_band_h = band_h.min(h);
+        for ly in 0..draw_band_h {
+            for lx in 0..w {
+                if inside_rounded_rect(lx, ly, w, h, clamped_r) {
+                    self.blend_pixel(x + lx, y + ly, color);
+                }
+            }
+        }
+    }
+}
+
+/// 乗算済みアルファ重み付きで RGBA8888 画素を取得する。
+fn fetch_pixel(img: &PanelImage, sx: i32, sy: i32) -> (f32, f32, f32, f32) {
+    let cx = sx.clamp(0, img.width as i32 - 1) as u32;
+    let cy = sy.clamp(0, img.height as i32 - 1) as u32;
+    let idx = ((cy * img.width + cx) * 4) as usize;
+    let a = img.rgba[idx + 3] as f32 / 255.0;
+    (
+        img.rgba[idx] as f32 * a,
+        img.rgba[idx + 1] as f32 * a,
+        img.rgba[idx + 2] as f32 * a,
+        a,
+    )
+}
+
+/// 乗算済みアルファ色合計を `ColorRgba` へ戻す。
+fn unpremultiply(r: f32, g: f32, b: f32, a: f32, weight_sum: f32) -> ColorRgba {
+    if weight_sum <= 1e-6 {
+        return ColorRgba::rgba(0, 0, 0, 0);
+    }
+    let out_a = (a / weight_sum).clamp(0.0, 1.0);
+    if out_a <= 1e-6 {
+        return ColorRgba::rgba(0, 0, 0, 0);
+    }
+    let inv_a = 1.0 / a;
+    ColorRgba::rgba(
+        (r * inv_a).round().clamp(0.0, 255.0) as u8,
+        (g * inv_a).round().clamp(0.0, 255.0) as u8,
+        (b * inv_a).round().clamp(0.0, 255.0) as u8,
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// 縮小時のエリア（ボックス）平均サンプリング。
+fn sample_box_area(img: &PanelImage, sx0: f32, sy0: f32, sx1: f32, sy1: f32) -> ColorRgba {
+    let max_x = img.width as i32 - 1;
+    let max_y = img.height as i32 - 1;
+    let ix0 = (sx0.floor() as i32).clamp(0, max_x);
+    let iy0 = (sy0.floor() as i32).clamp(0, max_y);
+    let ix1 = ((sx1.ceil() as i32) - 1).clamp(ix0, max_x);
+    let iy1 = ((sy1.ceil() as i32) - 1).clamp(iy0, max_y);
+
+    let (mut sr, mut sg, mut sb, mut sa, mut sw) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for iy in iy0..=iy1 {
+        let oy = (sy1.min((iy + 1) as f32) - sy0.max(iy as f32)).max(0.0);
+        if oy <= 0.0 {
+            continue;
+        }
+        for ix in ix0..=ix1 {
+            let ox = (sx1.min((ix + 1) as f32) - sx0.max(ix as f32)).max(0.0);
+            let w = ox * oy;
+            if w <= 0.0 {
+                continue;
+            }
+            let (pr, pg, pb, pa) = fetch_pixel(img, ix, iy);
+            sr += pr * w;
+            sg += pg * w;
+            sb += pb * w;
+            sa += pa * w;
+            sw += w;
+        }
+    }
+    unpremultiply(sr, sg, sb, sa, sw)
+}
+
+/// 等倍・拡大時のバイリニア補間サンプリング。
+fn sample_bilinear(img: &PanelImage, sx: f32, sy: f32) -> ColorRgba {
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let weights = [
+        (0, 0, (1.0 - fx) * (1.0 - fy)),
+        (1, 0, fx * (1.0 - fy)),
+        (0, 1, (1.0 - fx) * fy),
+        (1, 1, fx * fy),
+    ];
+    let (mut sr, mut sg, mut sb, mut sa) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for (ox, oy, w) in weights {
+        let (pr, pg, pb, pa) = fetch_pixel(img, x0 + ox, y0 + oy);
+        sr += pr * w;
+        sg += pg * w;
+        sb += pb * w;
+        sa += pa * w;
+    }
+    unpremultiply(sr, sg, sb, sa, 1.0)
 }
 
 /// ローカル座標 `(lx, ly)` が角丸矩形内部にあるか判定する。

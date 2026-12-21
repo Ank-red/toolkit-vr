@@ -468,7 +468,7 @@ pub struct HeadLockedLayout {
 
 /// 視線の正面から `side` 側へ `horizontal_deg`、上へ `vertical_deg` 振った方向へ、
 /// 距離 `distance_m` の位置に、目の方を向けたパネルの HMD 基準姿勢を返す。
-fn head_locked_panel_matrix(
+pub fn head_locked_panel_matrix(
     side: ScreenSide,
     horizontal_deg: f32,
     vertical_deg: f32,
@@ -516,6 +516,29 @@ pub fn compute_head_locked_layout(
         HudInfoPosition::Hidden => None,
     };
     HeadLockedLayout { buttons, info }
+}
+
+/// ボタンなしパッシブ視界固定時の情報欄 HMD 基準姿勢を返す。
+///
+/// `OppositeSide` の場合は反対側、`Above` / `Below` の場合は存在しないボタン枠の分を
+/// ずらさず基準側（`side`）へそのまま配置する。`Hidden` の場合は `None` を返す。
+pub fn compute_head_locked_info_only_pose(cfg: &HeadLockedConfig) -> Option<Mat34> {
+    let safe = cfg.sanitized();
+    match safe.info_position {
+        HudInfoPosition::Hidden => None,
+        HudInfoPosition::OppositeSide => Some(head_locked_panel_matrix(
+            safe.side.opposite(),
+            safe.horizontal_angle_deg,
+            safe.vertical_angle_deg,
+            safe.distance_m,
+        )),
+        HudInfoPosition::Above | HudInfoPosition::Below => Some(head_locked_panel_matrix(
+            safe.side,
+            safe.horizontal_angle_deg,
+            safe.vertical_angle_deg,
+            safe.distance_m,
+        )),
+    }
 }
 
 #[cfg(test)]
