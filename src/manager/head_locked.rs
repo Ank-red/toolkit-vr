@@ -7,7 +7,9 @@ use super::present::{DiagnosticsFrameInput, pointer_hit, pointer_ray_pose};
 use crate::backend::{HMD_DEVICE_INDEX, OverlayBackend, OverlaySlot, TrackingSnapshot};
 use crate::coordinator::CoordinationSnapshot;
 use crate::gesture::{TouchTracker, is_hit_in_interaction_zone};
-use crate::math::{Mat34, PanelRayHit, compute_head_locked_layout};
+use crate::math::{
+    Mat34, PanelRayHit, compute_head_locked_info_only_pose, compute_head_locked_layout,
+};
 use crate::renderer::{
     HUD_WIDTH, PanelRenderer, RenderedPanel, hud_buttons_height, hud_info_height,
 };
@@ -71,6 +73,13 @@ where
 
         let hud = self.config.head_locked.sanitized();
         let sort_order = self.config.sort_order;
+
+        // ボタンなし時は光線判定・カーソル表示を行わず、情報欄のみをパッシブ表示する
+        if self.spec.buttons.is_empty() {
+            self.step_head_locked_passive(&hud, sort_order, now);
+            return;
+        }
+
         let buttons_width_m = hud.buttons_width_m;
         let buttons_height_m =
             buttons_width_m * (hud_buttons_height(&self.spec) as f32 / HUD_WIDTH as f32);
@@ -225,6 +234,74 @@ where
                 interaction_locked: hit.is_some(),
                 trigger_pressed,
                 cursor_pressing: touch_update.cursor_pressing,
+            },
+        ) && frame_error.is_none()
+        {
+            frame_error = Some(diag_err);
+        }
+
+        self.last_error = frame_error;
+        self.sync_status_snapshot(visible_now, self.config.mount_preset, false);
+    }
+
+    /// ボタンなしの視界固定（パッシブ情報欄のみ）を処理する 1 フレーム分の処理。
+    ///
+    /// メインのボタンオーバーレイとカーソルを非表示にし、光線交差判定やトリガー処理を行わない。
+    fn step_head_locked_passive(
+        &mut self,
+        hud: &crate::types::HeadLockedConfig,
+        sort_order: u32,
+        now: Instant,
+    ) {
+        let mut frame_error: Option<String> = None;
+        let info_pose = compute_head_locked_info_only_pose(hud);
+
+        self.touch = TouchTracker::new();
+        self.reset_hud_hand_state();
+        self.last_hovered_id = None;
+        self.last_cursor_uv = None;
+        self.last_cursor_pressing = false;
+        self.last_targets.clear();
+        self.last_interaction_locked = false;
+
+        if self.cursor_overlay_ready
+            && let Err(e) = self.backend.set_slot_pose(OverlaySlot::Cursor, 0, None)
+        {
+            frame_error = Some(e.to_string());
+        }
+
+        if self.last_visible_sent != Some(false) {
+            match self.backend.set_overlay_visible(false) {
+                Ok(()) => self.last_visible_sent = Some(false),
+                Err(e) => {
+                    if frame_error.is_none() {
+                        frame_error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = self.sync_info_overlay(info_pose, hud.info_width_m, hud.info_alpha)
+            && frame_error.is_none()
+        {
+            frame_error = Some(e);
+        }
+
+        let visible_now = info_pose.is_some();
+        if let Some(diag_err) = self.update_diagnostics(
+            now,
+            DiagnosticsFrameInput {
+                visible: visible_now,
+                effective_mount_preset: self.config.mount_preset,
+                auto_evaded: false,
+                effective_sort_order: sort_order,
+                tracking: None,
+                panel_world: None,
+                touch_hit: None,
+                watch_metrics: None,
+                interaction_locked: false,
+                trigger_pressed: false,
+                cursor_pressing: false,
             },
         ) && frame_error.is_none()
         {

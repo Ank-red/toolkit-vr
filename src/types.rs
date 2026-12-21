@@ -152,6 +152,9 @@ pub struct PanelSpec {
     pub buttons: Vec<OverlayButton>,
     /// フッター補足メッセージ。
     pub footer_note: Option<String>,
+    /// パネル内に埋め込む任意ラスタ画像（ミニマップ等）。
+    #[serde(default)]
+    pub image: Option<PanelImage>,
 }
 
 /// 装着対象の手。
@@ -698,6 +701,10 @@ impl OverlayConfig {
         sanitize_f32(self.alpha, Self::default().alpha, 0.1, 1.0)
     }
 }
+
+#[path = "types_image.rs"]
+mod image;
+pub use image::{MAX_PANEL_IMAGE_DIM, PanelImage};
 
 #[path = "types_runtime.rs"]
 mod runtime;

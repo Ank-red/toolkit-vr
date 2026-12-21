@@ -378,3 +378,55 @@ fn ray_hits_panel_front_and_rejects_back_or_parallel_rays() {
     let nan = Vec3::new(f32::NAN, 0.0, 0.3);
     assert!(world_ray_to_panel_hit(&panel, nan, down, 0.20, 0.25).is_none());
 }
+
+#[test]
+fn head_locked_info_only_pose_matches_side_or_opposite_without_button_offset() {
+    let base = HeadLockedConfig {
+        side: ScreenSide::Right,
+        horizontal_angle_deg: 24.0,
+        vertical_angle_deg: -8.0,
+        distance_m: 1.1,
+        ..HeadLockedConfig::default()
+    };
+    let expected_same = head_locked_panel_matrix(
+        base.side,
+        base.horizontal_angle_deg,
+        base.vertical_angle_deg,
+        base.distance_m,
+    );
+    let expected_opposite = head_locked_panel_matrix(
+        base.side.opposite(),
+        base.horizontal_angle_deg,
+        base.vertical_angle_deg,
+        base.distance_m,
+    );
+
+    assert_eq!(
+        compute_head_locked_info_only_pose(&HeadLockedConfig {
+            info_position: HudInfoPosition::Above,
+            ..base
+        }),
+        Some(expected_same)
+    );
+    assert_eq!(
+        compute_head_locked_info_only_pose(&HeadLockedConfig {
+            info_position: HudInfoPosition::Below,
+            ..base
+        }),
+        Some(expected_same)
+    );
+    assert_eq!(
+        compute_head_locked_info_only_pose(&HeadLockedConfig {
+            info_position: HudInfoPosition::OppositeSide,
+            ..base
+        }),
+        Some(expected_opposite)
+    );
+    assert!(
+        compute_head_locked_info_only_pose(&HeadLockedConfig {
+            info_position: HudInfoPosition::Hidden,
+            ..base
+        })
+        .is_none()
+    );
+}

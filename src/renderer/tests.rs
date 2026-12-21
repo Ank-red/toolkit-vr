@@ -1,7 +1,12 @@
 //! `renderer` モジュールの単体テスト。
 
+use super::canvas::IMAGE_BG_COLOR;
+use super::hud::{HUD_INFO_IMAGE_MAX_HEIGHT, HUD_INFO_IMAGE_MIN_HEIGHT};
+use super::image_layout::{
+    GRID_BUTTON_COL_GAP, GRID_BUTTON_WIDTH, IMAGE_CAPTION_HEIGHT, WRIST_COMPACT_MAP_HEIGHT,
+};
 use super::*;
-use crate::types::{HandSide, OverlayButton, StatusBadge};
+use crate::types::{HandSide, HudInfoPosition, OverlayButton, PanelImage, ScreenSide, StatusBadge};
 
 fn sample_spec() -> PanelSpec {
     PanelSpec {
@@ -39,6 +44,7 @@ fn sample_spec() -> PanelSpec {
             },
         ],
         footer_note: None,
+        image: None,
     }
 }
 
@@ -133,6 +139,7 @@ fn buttons_never_overflow_bottom_bar_with_peer_tabs_three_badge_rows_and_five_bu
             })
             .collect(),
         footer_note: Some("非常に長いフッター補足メッセージの表示テスト".to_string()),
+        image: None,
     };
     let peers = vec![
         PeerInfo {
@@ -339,5 +346,265 @@ fn truncate_text_appends_ellipsis_when_exceeding_max_width() {
             .map(|ch| font.metrics(ch, 18.0).advance_width)
             .sum();
         assert!(rendered_w <= max_w + 1e-3);
+    }
+}
+
+fn solid_panel_image(
+    width: u32,
+    height: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    caption: Option<&str>,
+) -> PanelImage {
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    PanelImage {
+        width,
+        height,
+        rgba,
+        caption: caption.map(ToString::to_string),
+    }
+}
+
+#[test]
+fn wrist_with_image_and_no_buttons_allocates_large_map_above_bottom_bar() {
+    let renderer = PanelRenderer::new();
+    let spec = PanelSpec {
+        title: "次は右折 120m".to_string(),
+        subtitle: "駅前ターミナル".to_string(),
+        accent_hex: "#006494".to_string(),
+        badges: vec![StatusBadge {
+            label: "残距離".to_string(),
+            value: "1.2 km".to_string(),
+            tone: BadgeTone::Info,
+        }],
+        buttons: Vec::new(),
+        footer_note: None,
+        image: Some(solid_panel_image(
+            200,
+            400,
+            220,
+            80,
+            40,
+            Some("120m 先を右折"),
+        )),
+    };
+
+    let panel = renderer.render(&RenderContext {
+        spec: &spec,
+        peers: &[],
+        active_peer_id: None,
+        mount_preset: MountPreset::LeftInnerWrist,
+        coexistence_mode: CoexistenceMode::ExclusiveTab,
+        external_conflicts: &[],
+        hovered_id: None,
+        cursor_uv: None,
+        cursor_pressing: false,
+    });
+
+    assert_eq!(panel.rgba.len(), (PANEL_WIDTH * PANEL_HEIGHT * 4) as usize);
+    // 操作ボタンがないため下部バーの装着位置切替ターゲットのみ
+    let ids: Vec<&str> = panel.targets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec![TARGET_MOUNT_CYCLE]);
+
+    // 地図領域（ヘッダー 22+52+7 + バッジ 44 = 125）の左右余白は #0b1220、中央は元画像の色
+    let map_top = 125_usize;
+    let map_bottom = (BOTTOM_BAR_Y - BUTTON_BOTTOM_MARGIN) as usize;
+    assert!(
+        map_bottom - map_top >= 380,
+        "大型ミニマップ高さが十分あること"
+    );
+    let map_mid_y = (map_top + map_bottom) / 2;
+    let mid_idx = (map_mid_y * PANEL_WIDTH as usize + 256) * 4;
+    assert!(
+        panel.rgba[mid_idx] > 180,
+        "地図画像の中央画素が描画されること"
+    );
+
+    let pad_idx = (map_mid_y * PANEL_WIDTH as usize + 40) * 4;
+    assert_eq!(panel.rgba[pad_idx], IMAGE_BG_COLOR.r);
+    assert_eq!(panel.rgba[pad_idx + 1], IMAGE_BG_COLOR.g);
+    assert_eq!(panel.rgba[pad_idx + 2], IMAGE_BG_COLOR.b);
+
+    // 縦長画像の上端中央には半透明濃紺キャプション帯（34px）が重なり元画像より暗く赤みが残る
+    let cap_in_idx =
+        ((map_top + IMAGE_CAPTION_HEIGHT as usize - 1) * PANEL_WIDTH as usize + 256) * 4;
+    let cap_out_idx = ((map_top + IMAGE_CAPTION_HEIGHT as usize) * PANEL_WIDTH as usize + 256) * 4;
+    assert!(
+        (25..=100).contains(&panel.rgba[cap_in_idx]),
+        "キャプション帯下端内側が半透明合成されること (r={})",
+        panel.rgba[cap_in_idx]
+    );
+    assert!(
+        panel.rgba[cap_out_idx] > 180,
+        "キャプション帯直下は元画像色が保たれること (r={})",
+        panel.rgba[cap_out_idx]
+    );
+}
+
+#[test]
+fn wrist_with_image_and_four_buttons_uses_two_column_grid_without_overflow() {
+    let renderer = PanelRenderer::new();
+    let spec = PanelSpec {
+        title: "運行パネル".to_string(),
+        subtitle: "路線 A".to_string(),
+        accent_hex: "#006494".to_string(),
+        badges: (0..4)
+            .map(|i| StatusBadge {
+                label: format!("項目{i}"),
+                value: format!("値{i}"),
+                tone: BadgeTone::Success,
+            })
+            .collect(),
+        buttons: (0..4)
+            .map(|i| OverlayButton {
+                id: format!("act_{i}"),
+                label: format!("操作 {i}"),
+                sub_label: Some(format!("補足 {i}")),
+                style: ButtonStyle::Primary,
+                active: i == 0,
+                enabled: true,
+            })
+            .collect(),
+        footer_note: None,
+        image: Some(solid_panel_image(
+            464,
+            164,
+            30,
+            140,
+            200,
+            Some("ルート表示"),
+        )),
+    };
+    let peers = vec![
+        PeerInfo {
+            app_id: "driver".to_string(),
+            display_name: "Driver".to_string(),
+            short_label: "DRV".to_string(),
+            accent_hex: "#006494".to_string(),
+            hand: HandSide::Left,
+            mount_preset: MountPreset::LeftInnerWrist,
+            pid: 1,
+            updated_at_ms: 1,
+        },
+        PeerInfo {
+            app_id: "nav".to_string(),
+            display_name: "Navigator".to_string(),
+            short_label: "NAV".to_string(),
+            accent_hex: "#15803d".to_string(),
+            hand: HandSide::Left,
+            mount_preset: MountPreset::LeftInnerWrist,
+            pid: 2,
+            updated_at_ms: 1,
+        },
+    ];
+
+    let panel = renderer.render(&RenderContext {
+        spec: &spec,
+        peers: &peers,
+        active_peer_id: Some("driver"),
+        mount_preset: MountPreset::LeftInnerWrist,
+        coexistence_mode: CoexistenceMode::ExclusiveTab,
+        external_conflicts: &[],
+        hovered_id: None,
+        cursor_uv: None,
+        cursor_pressing: false,
+    });
+
+    let bottom_target = panel
+        .targets
+        .iter()
+        .find(|t| t.id == TARGET_MOUNT_CYCLE)
+        .expect("bottom bar");
+    let max_allowed_v = (BOTTOM_BAR_Y - BUTTON_BOTTOM_MARGIN) as f32 / PANEL_HEIGHT as f32;
+
+    let btns: Vec<&TouchTarget> = (0..4)
+        .map(|i| {
+            let id = format!("act_{i}");
+            panel
+                .targets
+                .iter()
+                .find(|t| t.id == id)
+                .expect("grid button target")
+        })
+        .collect();
+
+    let expected_w = GRID_BUTTON_WIDTH as f32 / PANEL_WIDTH as f32;
+    let expected_col1_u =
+        (24 + GRID_BUTTON_WIDTH + GRID_BUTTON_COL_GAP) as f32 / PANEL_WIDTH as f32;
+    assert!((btns[0].u_max - btns[0].u_min - expected_w).abs() < 1e-4);
+    assert!((btns[1].u_min - expected_col1_u).abs() < 1e-4);
+    assert!((btns[0].v_min - btns[1].v_min).abs() < 1e-4);
+    assert!((btns[2].v_min - btns[3].v_min).abs() < 1e-4);
+    assert!(btns[0].v_max < btns[2].v_min);
+    assert!(btns[0].u_max < btns[1].u_min);
+
+    for t in &btns {
+        assert!(t.v_max <= max_allowed_v + 1e-5);
+        assert!(t.v_max < bottom_target.v_min);
+    }
+
+    // 地図領域のピクセル高さが 164px で描画されていること
+    let map_top = 22 + 54 + 52 + 7 + 88;
+    let map_mid_y = map_top + WRIST_COMPACT_MAP_HEIGHT / 2;
+    let idx = (map_mid_y as usize * PANEL_WIDTH as usize + 256) * 4;
+    assert!(panel.rgba[idx + 2] > 160, "地図の中央が青系で描かれること");
+}
+
+#[test]
+fn hud_info_renders_image_and_footer_with_clamped_height() {
+    let renderer = PanelRenderer::new();
+    let mut base = sample_spec();
+    base.footer_note = None;
+    let no_img_h = hud_info_height(&base);
+
+    // 横長 -> 最小 220px にクランプ
+    let mut wide = base.clone();
+    wide.image = Some(solid_panel_image(1000, 100, 40, 180, 100, Some("横長")));
+    let wide_h = hud_info_height(&wide);
+    assert_eq!(wide_h, no_img_h + 14 + HUD_INFO_IMAGE_MIN_HEIGHT as u32);
+    let wide_panel = renderer.render_hud_info(&wide, 1.0);
+    assert_eq!(wide_panel.height, wide_h);
+
+    // 正方形 -> 最大 360px にクランプ
+    let mut square = base.clone();
+    square.image = Some(solid_panel_image(500, 500, 40, 120, 220, None));
+    let square_h = hud_info_height(&square);
+    assert_eq!(square_h, no_img_h + 14 + HUD_INFO_IMAGE_MAX_HEIGHT as u32);
+
+    // ちょうど中間アスペクト (472x300) + footer_note
+    let mut with_footer = base.clone();
+    with_footer.image = Some(solid_panel_image(472, 300, 200, 100, 40, None));
+    with_footer.footer_note = Some("次は終点です".to_string());
+    let footer_h = hud_info_height(&with_footer);
+    assert_eq!(footer_h, no_img_h + 14 + 300 + 14 + 34);
+    let rendered = renderer.render_hud_info(&with_footer, 0.9);
+    assert_eq!(rendered.height, footer_h);
+    assert!(rendered.targets.is_empty());
+}
+
+#[test]
+fn compose_hud_preview_returns_info_only_when_buttons_empty() {
+    let renderer = PanelRenderer::new();
+    let mut spec = sample_spec();
+    spec.buttons.clear();
+    spec.image = Some(solid_panel_image(472, 260, 50, 120, 200, None));
+
+    let empty_buttons = renderer.render_hud_buttons(&spec, None, 0.45);
+    let info = renderer.render_hud_info(&spec, 0.85);
+    assert!(empty_buttons.targets.is_empty());
+
+    for pos in [
+        HudInfoPosition::Above,
+        HudInfoPosition::Below,
+        HudInfoPosition::OppositeSide,
+    ] {
+        let preview =
+            renderer.compose_hud_preview(&empty_buttons, Some(&info), ScreenSide::Right, pos);
+        assert_eq!((preview.width, preview.height), (info.width, info.height));
+        assert_eq!(preview.rgba, info.rgba);
     }
 }

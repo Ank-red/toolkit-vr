@@ -26,6 +26,7 @@ pub use renderer::{PANEL_HEIGHT, PANEL_WIDTH, has_bundled_font};
 pub use types::{
     AppIdentity, BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, CustomOffset, HandSide,
     HeadLockedConfig, HudInfoPosition, MountPreset, OverlayButton, OverlayConfig,
-    OverlayDiagnostics, OverlayEvent, OverlayRuntimeStatus, PanelPlacement, PanelSpec, PeerInfo,
-    PointerHand, PoseDiagnostics, ScreenSide, StatusBadge, TouchConfig, WatchGestureConfig,
+    OverlayDiagnostics, OverlayEvent, OverlayRuntimeStatus, PanelImage, PanelPlacement, PanelSpec,
+    PeerInfo, PointerHand, PoseDiagnostics, ScreenSide, StatusBadge, TouchConfig,
+    WatchGestureConfig,
 };

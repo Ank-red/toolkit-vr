@@ -49,6 +49,7 @@ fn manager_triggers_button_event_and_renders_preview() {
             enabled: true,
         }],
         footer_note: None,
+        image: None,
     };
 
     let mut config = OverlayConfig {
@@ -152,6 +153,7 @@ struct MockBackend {
     info_appearance_calls: u32,
     info_pose: Option<Mat34>,
     last_alpha: Option<f32>,
+    last_visible: Option<bool>,
 }
 
 impl MockBackend {
@@ -176,6 +178,7 @@ impl MockBackend {
             info_appearance_calls: 0,
             info_pose: None,
             last_alpha: None,
+            last_visible: None,
         }
     }
 }
@@ -244,7 +247,8 @@ impl OverlayBackend for MockBackend {
         Ok(())
     }
 
-    fn set_overlay_visible(&mut self, _visible: bool) -> Result<(), OverlayError> {
+    fn set_overlay_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+        self.last_visible = Some(visible);
         Ok(())
     }
 
@@ -341,6 +345,7 @@ fn make_test_worker(
             enabled: true,
         }],
         footer_note: None,
+        image: None,
     };
     let mut cfg = config;
     cfg.peer_dir = Some(test_dir.to_string_lossy().to_string());
@@ -844,6 +849,7 @@ fn head_locked_static_preview_places_info_as_configured() {
             enabled: true,
         }],
         footer_note: None,
+        image: None,
     };
     let decode = |png_bytes: Vec<u8>| {
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -876,6 +882,68 @@ fn head_locked_static_preview_places_info_as_configured() {
     )
     .expect("hidden");
     assert_eq!(decode(hidden), (HUD_WIDTH, bh));
+}
+
+#[test]
+fn head_locked_passive_mode_hides_buttons_skips_pointer_and_shows_info_only() {
+    let config = head_locked_config(HudInfoPosition::Above);
+    let hmd = Mat34::from_translation(0.0, 1.5, 0.0);
+    let mut tracking = pointer_tracking(
+        Mat34::from_translation(-0.2, 1.0, -0.3),
+        Mat34::from_translation(0.2, 1.0, -0.3),
+    );
+    tracking.hmd = Some(hmd);
+    let (mut worker, test_dir) = make_test_worker(
+        "head_locked_passive",
+        config.clone(),
+        MockBackend::new(tracking),
+    );
+    let img = crate::types::PanelImage {
+        width: 200,
+        height: 150,
+        rgba: vec![120_u8; 200 * 150 * 4],
+        caption: Some("右折".to_string()),
+    };
+    worker.spec.buttons.clear();
+    worker.spec.image = Some(img);
+
+    let hud = config.head_locked.sanitized();
+    let expected_info = crate::math::compute_head_locked_info_only_pose(&hud).expect("info pose");
+    let info_world = hmd.mul_mat(&expected_info);
+    // コントローラ光線を情報欄ど真ん中へ向けてトリガーを引いても完全パッシブであること
+    worker.backend.tracking.right_pose =
+        Some(info_world.mul_mat(&Mat34::from_translation(0.0, 0.0, 0.4)));
+    worker.backend.tracking.right_trigger = 1.0;
+
+    worker.step_frame(Instant::now());
+
+    assert_eq!(worker.backend.last_visible, Some(false));
+    assert_eq!(worker.backend.info_pose, Some(expected_info));
+    assert_eq!(worker.backend.info_appearance_calls, 1);
+    assert!(worker.backend.haptic_devices.is_empty());
+    assert!(worker.last_hovered_id.is_none());
+    assert!(worker.last_cursor_uv.is_none());
+    assert!(!worker.last_cursor_pressing);
+    assert!(worker.last_status.visible);
+
+    // OppositeSide の場合は反対側へ配置
+    let mut opposite = config.clone();
+    opposite.head_locked.info_position = HudInfoPosition::OppositeSide;
+    let opp_pose = crate::math::compute_head_locked_info_only_pose(&opposite.head_locked);
+    worker.handle_command(WorkerCommand::UpdateConfig(opposite));
+    worker.step_frame(Instant::now());
+    assert_eq!(worker.backend.info_pose, opp_pose);
+
+    // ボタン 0 件の静的プレビューは情報欄単体の寸法になる
+    let preview_png =
+        VrOverlayManager::render_static_preview(&worker.spec, &config).expect("passive preview");
+    let decoder = png::Decoder::new(std::io::Cursor::new(preview_png));
+    let reader = decoder.read_info().expect("png info");
+    assert_eq!(reader.info().width, HUD_WIDTH);
+    assert_eq!(reader.info().height, hud_info_height(&worker.spec));
+
+    worker.coordinator.cleanup();
+    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[test]
@@ -1250,6 +1318,7 @@ fn handle_diagnostics_accessor_returns_snapshot_when_enabled() {
         badges: Vec::new(),
         buttons: Vec::new(),
         footer_note: None,
+        image: None,
     };
     let config = OverlayConfig {
         peer_dir: Some(test_dir.to_string_lossy().to_string()),
@@ -1627,6 +1696,7 @@ fn worker_panic_resets_running_flag_via_raii_guard() {
         badges: Vec::new(),
         buttons: Vec::new(),
         footer_note: None,
+        image: None,
     };
     let config = OverlayConfig {
         peer_dir: Some(test_dir.to_string_lossy().to_string()),
