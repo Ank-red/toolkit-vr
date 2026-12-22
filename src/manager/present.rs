@@ -3,7 +3,10 @@
 use std::time::Instant;
 
 use super::diagnostics_log::append_diagnostics_log;
-use super::{CURSOR_LIFT_M, CURSOR_UPLOAD_INTERVAL, DIAGNOSTICS_INTERVAL, OverlayWorker};
+use super::{
+    CURSOR_LIFT_M, CURSOR_UPLOAD_INTERVAL, DIAGNOSTICS_INTERVAL, MAX_CONSECUTIVE_UPLOAD_ERRORS,
+    OverlayWorker, UPLOAD_RETRY_INTERVAL,
+};
 use crate::backend::{
     OverlayBackend, OverlaySlot, TrackingSnapshot, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
     VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
@@ -25,6 +28,79 @@ where
     B: OverlayBackend,
     F: Fn(OverlayEvent),
 {
+    /// セッション接続／切断境界でキャッシュとアップロード失敗状態を初期化する。
+    pub(super) fn reset_session_caches(&mut self) {
+        self.panel_dirty = true;
+        self.cursor_dirty = true;
+        self.urgent_upload = true;
+        self.overlay_props_dirty = true;
+        self.last_applied_sort_order = None;
+        self.last_visible_sent = None;
+        self.last_conflict_probe = None;
+        self.last_mount_rel_sent = None;
+        self.cursor_appearance_sent = None;
+        self.info_overlay_ready = None;
+        self.info_dirty = true;
+        self.cached_info_panel = None;
+        self.last_info_pose_sent = None;
+        self.consecutive_upload_errors = 0;
+        self.last_upload_error_at = None;
+        self.last_texture_upload = None;
+    }
+
+    /// 前回のテクスチャ転送失敗からバックオフ間隔が経過しており試行可能かを返す。
+    pub(super) fn can_attempt_upload(&self, now: Instant) -> bool {
+        self.last_upload_error_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= UPLOAD_RETRY_INTERVAL)
+    }
+
+    /// テクスチャ転送成功時に連続失敗カウンタとバックオフ時刻をリセットする。
+    pub(super) fn record_upload_success(&mut self) {
+        self.consecutive_upload_errors = 0;
+        self.last_upload_error_at = None;
+    }
+
+    /// テクスチャ転送失敗を記録し、上限回数に達したら再接続復旧のためセッションを切断する。
+    pub(super) fn handle_upload_error(&mut self, now: Instant, err: String) {
+        self.consecutive_upload_errors = self.consecutive_upload_errors.saturating_add(1);
+        self.last_upload_error_at = Some(now);
+        if self.consecutive_upload_errors >= MAX_CONSECUTIVE_UPLOAD_ERRORS {
+            self.disconnect_for_recovery(now, err);
+        }
+    }
+
+    /// セッションをクリーン切断して全キャッシュをリセットし、再接続待機へ移行する。
+    pub(super) fn disconnect_for_recovery(&mut self, now: Instant, err: String) {
+        self.reset_session_caches();
+        self.external_conflicts.clear();
+        self.last_interaction_locked = false;
+        self.reset_hud_hand_state();
+        self.last_error = Some(err);
+        self.last_reconnect_attempt = Some(now);
+        self.backend.disconnect();
+    }
+
+    /// 切断後のフレーム終了処理（診断とステータススナップショットの更新）。
+    pub(super) fn finish_disconnected_frame(&mut self, now: Instant) {
+        let _ = self.update_diagnostics(
+            now,
+            DiagnosticsFrameInput {
+                visible: false,
+                effective_mount_preset: self.config.mount_preset,
+                auto_evaded: false,
+                effective_sort_order: self.config.sort_order,
+                tracking: None,
+                panel_world: None,
+                touch_hit: None,
+                watch_metrics: None,
+                interaction_locked: false,
+                trigger_pressed: false,
+                cursor_pressing: false,
+            },
+        );
+        self.sync_status_snapshot(false, self.config.mount_preset, false);
+    }
+
     /// オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲・OpenVR フラグ）を反映する。
     ///
     /// 失敗時はエラー文を返し、全項目成功するまで次フレームで自動リトライする。
@@ -211,36 +287,45 @@ where
 
         let throttle_elapsed = self
             .last_texture_upload
-            .is_none_or(|prev| now.duration_since(prev) >= CURSOR_UPLOAD_INTERVAL);
-        if self.cursor_dirty
-            && (self.urgent_upload || throttle_elapsed)
-            && let Some(base) = self.cached_base_panel.as_ref()
-        {
-            let composed_cursor = self.last_cursor_uv.filter(|_| cursor_in_panel);
-            let upload = if let Some((u, v)) = composed_cursor {
-                let composed = self.renderer.compose_with_cursor(
-                    base,
-                    Some((u, v)),
-                    self.last_cursor_pressing,
-                );
-                self.backend
-                    .upload_rgba_texture(base.width, base.height, &composed)
-            } else {
-                self.backend
-                    .upload_rgba_texture(base.width, base.height, &base.rgba)
-            };
-            match upload {
-                Ok(()) => {
-                    self.cursor_dirty = false;
-                    self.urgent_upload = false;
-                    self.last_texture_upload = Some(now);
-                }
-                Err(e) => {
-                    if frame_error.is_none() {
-                        frame_error = Some(e.to_string());
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= CURSOR_UPLOAD_INTERVAL);
+        if self.cursor_dirty && (self.urgent_upload || throttle_elapsed) {
+            if self.can_attempt_upload(now) {
+                if let Some(base) = self.cached_base_panel.as_ref() {
+                    let composed_cursor = self.last_cursor_uv.filter(|_| cursor_in_panel);
+                    let upload = if let Some((u, v)) = composed_cursor {
+                        let composed = self.renderer.compose_with_cursor(
+                            base,
+                            Some((u, v)),
+                            self.last_cursor_pressing,
+                        );
+                        self.backend
+                            .upload_rgba_texture(base.width, base.height, &composed)
+                    } else {
+                        self.backend
+                            .upload_rgba_texture(base.width, base.height, &base.rgba)
+                    };
+                    match upload {
+                        Ok(()) => {
+                            self.cursor_dirty = false;
+                            self.urgent_upload = false;
+                            self.last_texture_upload = Some(now);
+                            self.record_upload_success();
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if frame_error.is_none() {
+                                frame_error = Some(msg.clone());
+                            }
+                            self.urgent_upload = true;
+                            self.handle_upload_error(now, msg);
+                            if !self.backend.is_connected() {
+                                return frame_error;
+                            }
+                        }
                     }
-                    self.urgent_upload = true;
                 }
+            } else if frame_error.is_none() {
+                frame_error = self.last_error.clone();
             }
         }
 
@@ -371,7 +456,7 @@ where
             || self.last_status.external_conflicts != self.external_conflicts;
         let interval_elapsed = self
             .last_diagnostics_emit
-            .is_none_or(|prev| now.duration_since(prev) >= DIAGNOSTICS_INTERVAL);
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= DIAGNOSTICS_INTERVAL);
 
         if state_changed || interval_elapsed {
             self.cached_diagnostics_summary = Some(diag.summary.clone());
