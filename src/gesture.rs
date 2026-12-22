@@ -277,7 +277,7 @@ impl TouchTracker {
         let debounce = Duration::from_millis(safe_cfg.debounce_ms);
         let debounce_ok = self
             .last_trigger
-            .is_none_or(|prev| now.duration_since(prev) >= debounce);
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= debounce);
 
         let mut triggered_id = None;
         if trigger_edge

@@ -47,6 +47,10 @@ const CURSOR_UPLOAD_INTERVAL: Duration = Duration::from_millis(50);
 const CURSOR_LIFT_M: f32 = 0.002;
 /// 診断要約更新および診断ログ出力のスロットル間隔（約 5Hz）。
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(200);
+/// テクスチャ転送失敗後の再試行バックオフ間隔。
+const UPLOAD_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+/// 連続テクスチャ転送失敗でセッションを再接続復旧するまでの回数上限。
+const MAX_CONSECUTIVE_UPLOAD_ERRORS: u32 = 5;
 
 struct OverlayWorker<B, F> {
     identity: AppIdentity,
@@ -93,8 +97,14 @@ struct OverlayWorker<B, F> {
     info_overlay_ready: Option<bool>,
     /// 情報欄の画像を送り直す必要があるか
     info_dirty: bool,
+    /// 情報欄の描画キャッシュ `(alpha.to_bits(), panel)`
+    cached_info_panel: Option<(u32, RenderedPanel)>,
     /// 情報欄オーバーレイへ最後に送った HMD 基準姿勢（非表示中は `None`）
     last_info_pose_sent: Option<Mat34>,
+    /// 連続したテクスチャ転送失敗回数（成功時・接続リセット時に 0 へ戻る）
+    consecutive_upload_errors: u32,
+    /// 最後にテクスチャ転送が失敗した時刻
+    last_upload_error_at: Option<Instant>,
     /// 視界固定時の左右コントローラトリガー状態
     hud_triggers: HandedState<TriggerState>,
     /// 前フレームにおける視界固定時の左右コントローラトリガー押下状態
@@ -187,6 +197,7 @@ where
                     self.spec = spec;
                     self.panel_dirty = true;
                     self.info_dirty = true;
+                    self.cached_info_panel = None;
                 }
                 true
             }
@@ -210,6 +221,7 @@ where
                     self.last_diagnostics_emit = None;
                     self.panel_dirty = true;
                     self.info_dirty = true;
+                    self.cached_info_panel = None;
                     self.overlay_props_dirty = true;
                 }
                 true
@@ -307,7 +319,7 @@ where
         if !self.backend.is_connected() {
             let should_retry = self
                 .last_reconnect_attempt
-                .is_none_or(|t| now.duration_since(t) >= RECONNECT_INTERVAL);
+                .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_INTERVAL);
             if should_retry {
                 self.last_reconnect_attempt = Some(now);
                 match self
@@ -322,18 +334,7 @@ where
                         {
                             Ok(()) => {
                                 self.last_error = None;
-                                self.panel_dirty = true;
-                                self.cursor_dirty = true;
-                                self.urgent_upload = true;
-                                self.overlay_props_dirty = true;
-                                self.last_applied_sort_order = None;
-                                self.last_visible_sent = None;
-                                self.last_conflict_probe = None;
-                                self.last_mount_rel_sent = None;
-                                self.cursor_appearance_sent = None;
-                                self.info_overlay_ready = None;
-                                self.info_dirty = true;
-                                self.last_info_pose_sent = None;
+                                self.reset_session_caches();
                                 // カーソル専用オーバーレイを作れない場合はパネル画像へ合成して表示する
                                 let cursor_key = format!("{key}.cursor");
                                 let cursor_name = format!("{} cursor", self.identity.display_name);
@@ -406,29 +407,13 @@ where
         let tracking = match self.backend.poll_tracking() {
             Ok(t) => t,
             Err(e) => {
+                self.reset_session_caches();
                 self.external_conflicts.clear();
-                self.last_applied_sort_order = None;
                 self.last_interaction_locked = false;
                 self.reset_hud_hand_state();
                 self.last_error = Some(e.to_string());
                 self.backend.disconnect();
-                let _ = self.update_diagnostics(
-                    now,
-                    DiagnosticsFrameInput {
-                        visible: false,
-                        effective_mount_preset: self.config.mount_preset,
-                        auto_evaded: false,
-                        effective_sort_order: self.config.sort_order,
-                        tracking: None,
-                        panel_world: None,
-                        touch_hit: None,
-                        watch_metrics: None,
-                        interaction_locked: false,
-                        trigger_pressed: false,
-                        cursor_pressing: false,
-                    },
-                );
-                self.sync_status_snapshot(false, self.config.mount_preset, false);
+                self.finish_disconnected_frame(now);
                 return;
             }
         };
@@ -436,7 +421,7 @@ where
         // 3. 定期的な外部オーバーレイ（OVR Toolkit / XSOverlay / VRCX 等）干渉プローブ
         let should_probe = self
             .last_conflict_probe
-            .is_none_or(|t| now.duration_since(t) >= CONFLICT_PROBE_INTERVAL);
+            .is_none_or(|t| now.saturating_duration_since(t) >= CONFLICT_PROBE_INTERVAL);
         if should_probe {
             self.last_conflict_probe = Some(now);
             let conflicts = self
@@ -684,6 +669,10 @@ where
         ) && frame_error.is_none()
         {
             frame_error = Some(e);
+        }
+        if !self.backend.is_connected() {
+            self.finish_disconnected_frame(now);
+            return;
         }
 
         // 9. 可視フラグが変わった場合のみ ShowOverlay / HideOverlay を発行

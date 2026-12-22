@@ -13,6 +13,44 @@ use crate::backend::OverlaySlot;
 use crate::error::OverlayError;
 use crate::math::Mat34;
 
+/// 内部の GPU テクスチャスロット識別子（全 3 オーバーレイで共有プールを使う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) enum TextureSlot {
+    /// メインパネル（腕時計／視界固定ボタン群）。
+    Main,
+    /// 視界固定時の情報欄。
+    Info,
+    /// 光線カーソル専用オーバーレイ。
+    Cursor,
+}
+
+#[cfg(windows)]
+impl TextureSlot {
+    const fn index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Info => 1,
+            Self::Cursor => 2,
+        }
+    }
+}
+
+/// 補助オーバーレイごとの前回適用済み外観キャッシュ `(width_m.to_bits(), sort_order)`。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SlotAppearanceCache {
+    width_bits: Option<u32>,
+    sort_order: Option<u32>,
+}
+
+/// 補助オーバーレイスロットの配列添字を返す。
+const fn aux_slot_index(slot: OverlaySlot) -> usize {
+    match slot {
+        OverlaySlot::Cursor => 0,
+        OverlaySlot::Info => 1,
+    }
+}
+
 /// セッションが保持する指定スロットの `(ハンドル, 表示中か)` への可変参照を返す。
 pub(super) fn aux_slot_mut(sess: &mut OpenVrSession, slot: OverlaySlot) -> (&mut u64, &mut bool) {
     match slot {
@@ -48,39 +86,69 @@ pub(super) fn ensure_aux_overlay(
         *slot_handle = handle;
         *slot_shown = false;
     }
+    sess.aux_appearance[aux_slot_index(slot)] = SlotAppearanceCache::default();
     // SAFETY: 作成したばかりの有効なハンドルに対し入力方式を設定する。
     let input_code =
         unsafe { (sess.overlay.set_input_method)(handle, VR_OVERLAY_INPUT_METHOD_NONE) };
     check_overlay_err("SetOverlayInputMethod", input_code)?;
+    let bounds = VrTextureBounds {
+        u_min: 0.0,
+        v_min: 0.0,
+        u_max: 1.0,
+        v_max: 1.0,
+    };
+    // SAFETY: 作成したばかりの有効なハンドルに対し `VrTextureBounds` 参照を渡す。
+    let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &bounds) };
+    check_overlay_err("SetOverlayTextureBounds", bounds_code)?;
     apply_default_overlay_flags_with(sess.overlay.set_flag, handle);
     Ok(true)
 }
 
 /// 補助オーバーレイの画像・横幅・描画優先度を設定する。ハンドルが無効な場合は何もしない。
 pub(super) fn set_aux_appearance(
-    sess: &OpenVrSession,
-    handle: u64,
+    sess: &mut OpenVrSession,
+    slot: OverlaySlot,
     width: u32,
     height: u32,
     rgba: &[u8],
     width_m: f32,
     sort_order: u32,
 ) -> Result<(), OverlayError> {
+    let (handle, tex_slot) = match slot {
+        OverlaySlot::Cursor => (sess.cursor_handle, TextureSlot::Cursor),
+        OverlaySlot::Info => (sess.info_handle, TextureSlot::Info),
+    };
     if handle == INVALID_OVERLAY_HANDLE {
         return Ok(());
     }
-    let expected_len = (width as usize) * (height as usize) * 4;
-    if rgba.len() != expected_len {
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected_len != Some(rgba.len()) {
         return Err(OverlayError::Render(
             "RGBA バッファ長が寸法と一致しません".into(),
         ));
     }
-    // SAFETY: 有効なオーバーレイハンドルと幅を渡す。
-    let width_code = unsafe { (sess.overlay.set_width)(handle, width_m) };
-    check_overlay_err("SetOverlayWidthInMeters", width_code)?;
-    // SAFETY: 有効なオーバーレイハンドルと優先度を渡す。
-    let sort_code = unsafe { (sess.overlay.set_sort_order)(handle, sort_order) };
-    check_overlay_err("SetOverlaySortOrder", sort_code)?;
+    let cache_idx = aux_slot_index(slot);
+    let width_bits = width_m.to_bits();
+    if sess.aux_appearance[cache_idx].width_bits != Some(width_bits) {
+        // SAFETY: 有効なオーバーレイハンドルと幅を渡す。
+        let width_code = unsafe { (sess.overlay.set_width)(handle, width_m) };
+        check_overlay_err("SetOverlayWidthInMeters", width_code)?;
+        sess.aux_appearance[cache_idx].width_bits = Some(width_bits);
+    }
+    if sess.aux_appearance[cache_idx].sort_order != Some(sort_order) {
+        // SAFETY: 有効なオーバーレイハンドルと優先度を渡す。
+        let sort_code = unsafe { (sess.overlay.set_sort_order)(handle, sort_order) };
+        check_overlay_err("SetOverlaySortOrder", sort_code)?;
+        sess.aux_appearance[cache_idx].sort_order = Some(sort_order);
+    }
+    #[cfg(windows)]
+    if upload_via_gpu_texture(sess, tex_slot, handle, width, height, rgba) {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = tex_slot;
     // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
     let code =
         unsafe { (sess.overlay.set_raw)(handle, rgba.as_ptr().cast::<c_void>(), width, height, 4) };
@@ -136,49 +204,59 @@ pub(super) fn read_trigger_value(sess: &OpenVrSession, device_index: u32) -> f32
     trigger_value_from_state(&state)
 }
 
-/// パネル画像を D3D11 テクスチャへ書き込み `SetOverlayTexture` で渡す。
+/// 指定スロットの画像を共有 D3D11 デバイスのテクスチャへ書き込み `SetOverlayTexture` で渡す。
 ///
-/// 渡せた場合は `true`。初期化や受け渡しに失敗した場合は以後この経路を使わず `false` を返す
+/// 渡せた場合は `true`。初期化や受け渡しに失敗した場合は以後該当経路を使わず `false` を返す
 /// （呼び出し元は `SetOverlayRaw` で送る）。
 #[cfg(windows)]
 pub(super) fn upload_via_gpu_texture(
     sess: &mut OpenVrSession,
+    slot: TextureSlot,
+    handle: u64,
     width: u32,
     height: u32,
     rgba: &[u8],
 ) -> bool {
-    let state = &mut sess.panel_texture;
-    if state.disabled {
+    let slot_idx = slot.index();
+    let clear_texture = sess.overlay.clear_texture;
+    let set_texture = sess.overlay.set_texture;
+    let pool = &mut sess.gpu_textures;
+    if pool.disabled || pool.slot_disabled[slot_idx] {
         return false;
     }
-    if state.textures.is_none() {
-        match super::super::d3d11::D3d11PanelTextures::new() {
-            Ok(textures) => state.textures = Some(textures),
+    if pool.device.is_none() {
+        match super::super::d3d11::D3d11Device::new() {
+            Ok(dev) => pool.device = Some(dev),
             Err(e) => {
                 eprintln!("[toolkit-vr] GPU テクスチャを使えないため従来方式で表示します: {e}");
-                state.disabled = true;
+                pool.disabled = true;
                 return false;
             }
         }
     }
-    let Some(textures) = state.textures.as_mut() else {
+    let Some(dev) = pool.device.as_ref() else {
         return false;
     };
-    let current_size = textures.size();
+    let tex_slot = match slot {
+        TextureSlot::Main => &mut pool.main,
+        TextureSlot::Info => &mut pool.info,
+        TextureSlot::Cursor => &mut pool.cursor,
+    };
+    let current_size = tex_slot.size();
     if current_size != (0, 0) && current_size != (width, height) {
         // SAFETY: リサイズで既存 D3D11 テクスチャを解放する前に、OpenVR 側の参照を明示解除する。
-        let _ = unsafe { (sess.overlay.clear_texture)(sess.overlay_handle) };
+        let _ = unsafe { clear_texture(handle) };
     }
-    let texture = match textures.write(width, height, rgba) {
+    let texture = match tex_slot.write(dev, width, height, rgba) {
         Ok(texture) => texture,
         Err(e) => {
             eprintln!(
                 "[toolkit-vr] GPU テクスチャへの書き込みに失敗したため従来方式で表示します: {e}"
             );
             // SAFETY: D3D11 テクスチャを破棄する前に OpenVR 側の参照を解除する。
-            let _ = unsafe { (sess.overlay.clear_texture)(sess.overlay_handle) };
-            state.textures = None;
-            state.disabled = true;
+            let _ = unsafe { clear_texture(handle) };
+            tex_slot.release_textures();
+            pool.slot_disabled[slot_idx] = true;
             return false;
         }
     };
@@ -188,15 +266,15 @@ pub(super) fn upload_via_gpu_texture(
         color_space: COLOR_SPACE_AUTO,
     };
     // SAFETY: 有効なオーバーレイハンドルと、生存中の D3D11 テクスチャを指す `Texture_t` を渡す。
-    let code = unsafe { (sess.overlay.set_texture)(sess.overlay_handle, &vr_texture) };
+    let code = unsafe { set_texture(handle, &vr_texture) };
     if code != 0 {
         eprintln!(
             "[toolkit-vr] SetOverlayTexture がエラーコード {code} を返したため従来方式で表示します"
         );
         // SAFETY: D3D11 テクスチャを破棄する前に OpenVR 側の参照を解除する。
-        let _ = unsafe { (sess.overlay.clear_texture)(sess.overlay_handle) };
-        state.textures = None;
-        state.disabled = true;
+        let _ = unsafe { clear_texture(handle) };
+        tex_slot.release_textures();
+        pool.slot_disabled[slot_idx] = true;
         return false;
     }
     true
@@ -225,7 +303,7 @@ fn controller_tip_local(
     let entry = sess.tip_cache.get_mut(device_index as usize)?;
     if entry
         .checked_at
-        .is_some_and(|t| now.duration_since(t) < TIP_REFRESH_INTERVAL)
+        .is_some_and(|t| now.saturating_duration_since(t) < TIP_REFRESH_INTERVAL)
     {
         return entry.local;
     }

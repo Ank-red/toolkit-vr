@@ -151,7 +151,10 @@ struct MockBackend {
     haptic_devices: Vec<u32>,
     info_supported: bool,
     info_appearance_calls: u32,
+    fail_info_appearance_remaining: u32,
     info_pose: Option<Mat34>,
+    connect_calls: u32,
+    disconnect_calls: u32,
     last_alpha: Option<f32>,
     last_visible: Option<bool>,
 }
@@ -176,7 +179,10 @@ impl MockBackend {
             haptic_devices: Vec::new(),
             info_supported: true,
             info_appearance_calls: 0,
+            fail_info_appearance_remaining: 0,
             info_pose: None,
+            connect_calls: 0,
+            disconnect_calls: 0,
             last_alpha: None,
             last_visible: None,
         }
@@ -193,11 +199,13 @@ impl OverlayBackend for MockBackend {
     }
 
     fn try_connect(&mut self, _dll_override: Option<&str>) -> Result<(), OverlayError> {
+        self.connect_calls += 1;
         self.connected = true;
         Ok(())
     }
 
     fn disconnect(&mut self) {
+        self.disconnect_calls += 1;
         self.connected = false;
     }
 
@@ -290,7 +298,16 @@ impl OverlayBackend for MockBackend {
     ) -> Result<(), OverlayError> {
         match slot {
             OverlaySlot::Cursor => self.cursor_appearance_calls += 1,
-            OverlaySlot::Info => self.info_appearance_calls += 1,
+            OverlaySlot::Info => {
+                self.info_appearance_calls += 1;
+                if self.fail_info_appearance_remaining > 0 {
+                    self.fail_info_appearance_remaining -= 1;
+                    return Err(OverlayError::OpenVrOverlay {
+                        op: "SetOverlayRaw",
+                        code: 20,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -419,7 +436,10 @@ fn make_test_worker(
         hud_active: false,
         info_overlay_ready: None,
         info_dirty: true,
+        cached_info_panel: None,
         last_info_pose_sent: None,
+        consecutive_upload_errors: 0,
+        last_upload_error_at: None,
         hud_triggers: HandedState::new(TriggerState::new(), TriggerState::new()),
         hud_prev_pressed: HandedState::new(false, false),
         hud_pointer_hand: None,
@@ -1723,5 +1743,91 @@ fn worker_panic_resets_running_flag_via_raii_guard() {
     assert!(handle.diagnostics().is_none());
 
     handle.stop();
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn info_upload_errors_backoff_500ms_and_reconnect_after_five_failures() {
+    let config = head_locked_config(HudInfoPosition::Above);
+    let tracking = pointer_tracking(
+        Mat34::from_translation(-0.2, 1.0, -0.3),
+        Mat34::from_translation(0.2, 1.0, -0.3),
+    );
+    let mut backend = MockBackend::new(tracking);
+    backend.fail_info_appearance_remaining = MAX_CONSECUTIVE_UPLOAD_ERRORS;
+
+    let (mut worker, test_dir) = make_test_worker("info_backoff_reconnect", config, backend);
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+
+    // 1 回目の失敗: エラーを記録し、情報欄の描画キャッシュを保持する
+    worker.step_frame(t0);
+    assert_eq!(worker.backend.info_appearance_calls, 1);
+    assert_eq!(worker.consecutive_upload_errors, 1);
+    assert!(worker.backend.connected);
+    assert!(worker.info_dirty);
+    assert!(worker.last_error.is_some());
+    let cached_ptr = worker
+        .cached_info_panel
+        .as_ref()
+        .expect("cached info panel")
+        .1
+        .rgba
+        .as_ptr();
+
+    // 500ms 未満の間は毎フレーム連打されず、キャッシュも再描画されない
+    for offset in [16, 100, 499] {
+        worker.step_frame(ms(offset));
+        assert_eq!(worker.backend.info_appearance_calls, 1);
+        assert!(worker.last_error.is_some());
+        assert_eq!(
+            worker
+                .cached_info_panel
+                .as_ref()
+                .expect("cached info panel kept")
+                .1
+                .rgba
+                .as_ptr(),
+            cached_ptr
+        );
+    }
+
+    // 500ms 間隔で 2〜4 回目の失敗（4 回目時点ではまだ切断しない）
+    for (attempt, base_ms) in [(2, 500_u64), (3, 1000), (4, 1500)] {
+        worker.step_frame(ms(base_ms));
+        assert_eq!(worker.backend.info_appearance_calls, attempt);
+        assert_eq!(worker.consecutive_upload_errors, attempt);
+        assert!(worker.backend.connected);
+        assert_eq!(worker.backend.disconnect_calls, 0);
+        // バックオフ中は再試行しない
+        worker.step_frame(ms(base_ms + 499));
+        assert_eq!(worker.backend.info_appearance_calls, attempt);
+    }
+
+    // 5 回目の失敗でセッションをクリーン切断し、キャッシュと失敗カウンタをリセットする
+    worker.step_frame(ms(2000));
+    assert_eq!(worker.backend.info_appearance_calls, 5);
+    assert_eq!(worker.backend.disconnect_calls, 1);
+    assert!(!worker.backend.connected);
+    assert_eq!(worker.consecutive_upload_errors, 0);
+    assert!(worker.last_upload_error_at.is_none());
+    assert!(worker.cached_info_panel.is_none());
+    assert!(worker.last_error.is_some());
+
+    // RECONNECT_INTERVAL 未満の間は再接続しない
+    worker.step_frame(ms(2016));
+    assert!(!worker.backend.connected);
+    assert_eq!(worker.backend.connect_calls, 0);
+
+    // RECONNECT_INTERVAL 経過後に自動再接続し、正常復帰する
+    worker.step_frame(ms(2000) + RECONNECT_INTERVAL);
+    assert!(worker.backend.connected);
+    assert_eq!(worker.backend.connect_calls, 1);
+    assert_eq!(worker.backend.info_appearance_calls, 6);
+    assert!(!worker.info_dirty);
+    assert!(worker.last_error.is_none());
+    assert!(worker.backend.info_pose.is_some());
+
+    worker.coordinator.cleanup();
     let _ = fs::remove_dir_all(&test_dir);
 }

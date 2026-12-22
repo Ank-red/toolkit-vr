@@ -145,17 +145,27 @@ pub(super) struct TipCacheEntry {
     pub(super) checked_at: Option<Instant>,
 }
 
-/// パネル画像を GPU テクスチャで渡すための状態。
+/// 全 3 オーバーレイスロットで単一 D3D11 デバイスを共有する GPU テクスチャプール。
 ///
-/// Windows では D3D11 テクスチャを `SetOverlayTexture` へ渡し、使えない環境や
-/// ランタイムが受け付けない場合は `SetOverlayRaw` へ切り替える。
+/// Windows では各スロットの D3D11 テクスチャを `SetOverlayTexture` へ渡し、
+/// 使えない環境や受け付けないランタイムでは `SetOverlayRaw` へ切り替える。
 #[derive(Default)]
-pub(super) struct PanelTextureState {
+pub(super) struct GpuTexturePool {
+    // 重要: すべての ID3D11Texture2D を先に Release してから ID3D11Device と d3d11.dll を解放する。
     #[cfg(windows)]
-    pub(super) textures: Option<super::d3d11::D3d11PanelTextures>,
-    /// GPU テクスチャ経路を使わない（初期化や受け渡しに失敗した）
+    pub(super) main: super::d3d11::D3d11TextureSlot,
+    #[cfg(windows)]
+    pub(super) info: super::d3d11::D3d11TextureSlot,
+    #[cfg(windows)]
+    pub(super) cursor: super::d3d11::D3d11TextureSlot,
+    #[cfg(windows)]
+    pub(super) device: Option<super::d3d11::D3d11Device>,
+    /// D3D11 デバイス作成不能等で GPU テクスチャ経路全体を無効化したか
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) disabled: bool,
+    /// スロット単位で GPU テクスチャ経路を無効化したか `[Main, Info, Cursor]`
+    #[cfg(windows)]
+    pub(super) slot_disabled: [bool; 3],
 }
 
 struct OpenVrSession {
@@ -169,10 +179,12 @@ struct OpenVrSession {
     cursor_shown: bool,
     info_handle: u64,
     info_shown: bool,
+    /// 補助オーバーレイ（Cursor / Info）の直近適用済み外観キャッシュ
+    aux_appearance: [SlotAppearanceCache; 2],
     /// デバイス番号ごとのコントローラ先端部品の相対姿勢キャッシュ
     tip_cache: [TipCacheEntry; MAX_TRACKED_DEVICES],
-    /// パネル画像を GPU テクスチャで渡すための状態
-    panel_texture: PanelTextureState,
+    /// 全 3 オーバーレイスロット共有の GPU テクスチャプール
+    gpu_textures: GpuTexturePool,
     // 重要: 最後に宣言することで `Drop::drop` による終了処理と `transport`（DLL 解放）が
     // 完了した後に排他フラグを解放する。
     _active_guard: SessionActiveGuard,
@@ -183,24 +195,22 @@ unsafe impl Send for OpenVrSession {}
 
 impl Drop for OpenVrSession {
     fn drop(&mut self) {
-        if self.info_handle != INVALID_OVERLAY_HANDLE {
-            // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
-            let _ = unsafe { (self.overlay.destroy_overlay)(self.info_handle) };
-            self.info_handle = INVALID_OVERLAY_HANDLE;
+        for handle_ref in [
+            &mut self.info_handle,
+            &mut self.cursor_handle,
+            &mut self.overlay_handle,
+        ] {
+            if *handle_ref != INVALID_OVERLAY_HANDLE {
+                // SAFETY: 全 3 ハンドルとも破棄前に GPU テクスチャ参照を明示解除し、続いて破棄する。
+                unsafe {
+                    let _ = (self.overlay.clear_texture)(*handle_ref);
+                    let _ = (self.overlay.destroy_overlay)(*handle_ref);
+                }
+                *handle_ref = INVALID_OVERLAY_HANDLE;
+            }
         }
-        if self.cursor_handle != INVALID_OVERLAY_HANDLE {
-            // SAFETY: 有効なセッションとハンドルに対して破棄を呼ぶ。
-            let _ = unsafe { (self.overlay.destroy_overlay)(self.cursor_handle) };
-            self.cursor_handle = INVALID_OVERLAY_HANDLE;
-        }
-        if self.overlay_handle != INVALID_OVERLAY_HANDLE {
-            // SAFETY: オーバーレイ破棄前に GPU テクスチャ参照を明示解除し、続いてハンドルを破棄する。
-            let _ = unsafe { (self.overlay.clear_texture)(self.overlay_handle) };
-            let _ = unsafe { (self.overlay.destroy_overlay)(self.overlay_handle) };
-            self.overlay_handle = INVALID_OVERLAY_HANDLE;
-        }
-        // オーバーレイ参照を解除したあと、ランタイム終了前にパネル用の GPU テクスチャを解放する
-        self.panel_texture = PanelTextureState::default();
+        // 全オーバーレイの参照を解除したあと、ランタイム終了前に GPU リソースを解放する。
+        self.gpu_textures = GpuTexturePool::default();
         match &self.transport {
             RuntimeTransport::OpenVrApi { shutdown_fn, .. } => {
                 // SAFETY: `VR_InitInternal` 成功後に一度だけ終了処理を行う。
@@ -493,7 +503,14 @@ impl OverlayBackend for OpenVrBackend {
             ));
         }
         #[cfg(windows)]
-        if upload_via_gpu_texture(sess, width, height, rgba) {
+        if upload_via_gpu_texture(
+            sess,
+            TextureSlot::Main,
+            sess.overlay_handle,
+            width,
+            height,
+            rgba,
+        ) {
             return Ok(());
         }
         // SAFETY: `rgba` は `width * height * 4` バイトの連続メモリであり同期的に読み取られる。
@@ -540,14 +557,10 @@ impl OverlayBackend for OpenVrBackend {
         width_m: f32,
         sort_order: u32,
     ) -> Result<(), OverlayError> {
-        let Some(sess) = self.session.as_ref() else {
+        let Some(sess) = self.session.as_mut() else {
             return Err(OverlayError::RuntimeNotFound("未接続".to_string()));
         };
-        let handle = match slot {
-            OverlaySlot::Cursor => sess.cursor_handle,
-            OverlaySlot::Info => sess.info_handle,
-        };
-        set_aux_appearance(sess, handle, width, height, rgba, width_m, sort_order)
+        set_aux_appearance(sess, slot, width, height, rgba, width_m, sort_order)
     }
 
     fn set_slot_pose(

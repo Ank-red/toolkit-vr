@@ -202,11 +202,19 @@ where
         {
             frame_error = Some(e);
         }
+        if !self.backend.is_connected() {
+            self.finish_disconnected_frame(now);
+            return;
+        }
 
-        if let Some(e) = self.sync_info_overlay(layout.info, hud.info_width_m, hud.info_alpha)
+        if let Some(e) = self.sync_info_overlay(now, layout.info, hud.info_width_m, hud.info_alpha)
             && frame_error.is_none()
         {
             frame_error = Some(e);
+        }
+        if !self.backend.is_connected() {
+            self.finish_disconnected_frame(now);
+            return;
         }
 
         if self.last_visible_sent != Some(visible_now) {
@@ -281,10 +289,14 @@ where
             }
         }
 
-        if let Some(e) = self.sync_info_overlay(info_pose, hud.info_width_m, hud.info_alpha)
+        if let Some(e) = self.sync_info_overlay(now, info_pose, hud.info_width_m, hud.info_alpha)
             && frame_error.is_none()
         {
             frame_error = Some(e);
+        }
+        if !self.backend.is_connected() {
+            self.finish_disconnected_frame(now);
+            return;
         }
 
         let visible_now = info_pose.is_some();
@@ -332,6 +344,7 @@ where
         self.overlay_props_dirty = true;
         self.panel_dirty = true;
         self.info_dirty = true;
+        self.cached_info_panel = None;
         self.hud_active = true;
     }
 
@@ -366,6 +379,7 @@ where
     /// `rel` が `None`（情報欄を表示しない設定）の場合は非表示にする。
     fn sync_info_overlay(
         &mut self,
+        now: Instant,
         rel: Option<Mat34>,
         width_m: f32,
         alpha: f32,
@@ -403,18 +417,40 @@ where
             return error;
         };
 
-        if self.info_dirty {
+        let alpha_bits = alpha.to_bits();
+        let alpha_changed = self
+            .cached_info_panel
+            .as_ref()
+            .is_none_or(|(bits, _)| *bits != alpha_bits);
+        if alpha_changed {
             let info = self.renderer.render_hud_info(&self.spec, alpha);
-            match self.backend.set_slot_appearance(
-                OverlaySlot::Info,
-                info.width,
-                info.height,
-                &info.rgba,
-                width_m,
-                self.config.sort_order,
-            ) {
-                Ok(()) => self.info_dirty = false,
-                Err(e) => return Some(e.to_string()),
+            self.cached_info_panel = Some((alpha_bits, info));
+            self.info_dirty = true;
+        }
+        if self.info_dirty {
+            if self.can_attempt_upload(now) {
+                if let Some((_, info)) = self.cached_info_panel.as_ref() {
+                    match self.backend.set_slot_appearance(
+                        OverlaySlot::Info,
+                        info.width,
+                        info.height,
+                        &info.rgba,
+                        width_m,
+                        self.config.sort_order,
+                    ) {
+                        Ok(()) => {
+                            self.info_dirty = false;
+                            self.record_upload_success();
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            self.handle_upload_error(now, msg.clone());
+                            return Some(msg);
+                        }
+                    }
+                }
+            } else if error.is_none() {
+                error = self.last_error.clone();
             }
         }
         if self.last_info_pose_sent != Some(rel) {

@@ -115,18 +115,17 @@ unsafe fn release(obj: *mut c_void) {
     }
 }
 
-/// パネル画像用の D3D11 デバイスと交互書き込み用テクスチャ。
-pub(super) struct D3d11PanelTextures {
+/// パネル画像用の単一 Direct3D 11 デバイスとイミディエイトコンテキスト。
+///
+/// 複数のオーバーレイスロット（[`D3d11TextureSlot`]）から共有して利用する。
+pub(super) struct D3d11Device {
     device: *mut c_void,
     context: *mut c_void,
-    textures: [*mut c_void; TEXTURE_COUNT],
-    size: (u32, u32),
-    next: usize,
     // 重要: COM オブジェクトを解放した後に DLL を解放するため最後に宣言する。
     _lib: Library,
 }
 
-impl D3d11PanelTextures {
+impl D3d11Device {
     /// ハードウェア D3D11 デバイスを作成する。作成できない環境ではエラーを返す。
     pub(super) fn new() -> Result<Self, String> {
         // SAFETY: System32 の d3d11.dll を安全な検索順序で読み込む。
@@ -166,67 +165,8 @@ impl D3d11PanelTextures {
         Ok(Self {
             device,
             context,
-            textures: [std::ptr::null_mut(); TEXTURE_COUNT],
-            size: (0, 0),
-            next: 0,
             _lib: lib,
         })
-    }
-
-    /// 現在の確保済みテクスチャ寸法 `(width, height)` を返す（未確保時は `(0, 0)`）。
-    pub(super) const fn size(&self) -> (u32, u32) {
-        self.size
-    }
-
-    /// RGBA 画像を次のテクスチャへ書き込み、そのテクスチャ（`ID3D11Texture2D*`）を返す。
-    pub(super) fn write(
-        &mut self,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> Result<*mut c_void, String> {
-        let expected_len = (width as usize) * (height as usize) * 4;
-        if rgba.len() != expected_len || width == 0 || height == 0 {
-            return Err("RGBA バッファ長が寸法と一致しません".to_string());
-        }
-        if self.size != (width, height) {
-            let mut new_textures = [std::ptr::null_mut(); TEXTURE_COUNT];
-            for slot in &mut new_textures {
-                match self.create_texture(width, height) {
-                    Ok(tex) => *slot = tex,
-                    Err(e) => {
-                        for created in new_textures {
-                            // SAFETY: 直前に自身が作成したテクスチャのみを解放する。
-                            unsafe { release(created) };
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            self.release_textures();
-            self.textures = new_textures;
-            self.size = (width, height);
-            self.next = 0;
-        }
-        let texture = self.textures[self.next];
-        // SAFETY: 有効なデバイスコンテキストとテクスチャに、寸法どおりの連続 RGBA を書き込む。
-        unsafe {
-            let update =
-                vtable_fn::<UpdateSubresourceFn>(self.context, VTBL_CONTEXT_UPDATE_SUBRESOURCE);
-            update(
-                self.context,
-                texture,
-                0,
-                std::ptr::null(),
-                rgba.as_ptr().cast::<c_void>(),
-                width * 4,
-                0,
-            );
-            let flush = vtable_fn::<FlushFn>(self.context, VTBL_CONTEXT_FLUSH);
-            flush(self.context);
-        }
-        self.next = (self.next + 1) % TEXTURE_COUNT;
-        Ok(texture)
     }
 
     fn create_texture(&self, width: u32, height: u32) -> Result<*mut c_void, String> {
@@ -257,26 +197,125 @@ impl D3d11PanelTextures {
         Ok(texture)
     }
 
-    fn release_textures(&mut self) {
-        for slot in &mut self.textures {
-            // SAFETY: 自身が作成したテクスチャのみを解放する。
-            unsafe { release(*slot) };
-            *slot = std::ptr::null_mut();
+    fn update_and_flush(&self, texture: *mut c_void, width: u32, rgba: &[u8]) {
+        // SAFETY: 有効なデバイスコンテキストとテクスチャに、寸法どおりの連続 RGBA を書き込む。
+        unsafe {
+            let update =
+                vtable_fn::<UpdateSubresourceFn>(self.context, VTBL_CONTEXT_UPDATE_SUBRESOURCE);
+            update(
+                self.context,
+                texture,
+                0,
+                std::ptr::null(),
+                rgba.as_ptr().cast::<c_void>(),
+                width * 4,
+                0,
+            );
+            let flush = vtable_fn::<FlushFn>(self.context, VTBL_CONTEXT_FLUSH);
+            flush(self.context);
         }
-        self.size = (0, 0);
     }
 }
 
-impl Drop for D3d11PanelTextures {
+impl Drop for D3d11Device {
     fn drop(&mut self) {
-        self.release_textures();
-        // SAFETY: 自身が作成したデバイスコンテキストとデバイスを一度だけ解放する。
+        // SAFETY: 自身が作成したデバイスコンテキストとデバイスを context -> device の順で解放する。
+        // `_lib` は本 `drop` 完了後に自動解放される。
         unsafe {
             release(self.context);
             release(self.device);
         }
         self.context = std::ptr::null_mut();
         self.device = std::ptr::null_mut();
+    }
+}
+
+/// オーバーレイスロット 1 本分の交互書き込み用 D3D11 テクスチャ組（ダブルバッファ）。
+///
+/// 重要: 保持する `ID3D11Texture2D` は必ず共有元の [`D3d11Device`] より先に破棄すること。
+pub(super) struct D3d11TextureSlot {
+    textures: [*mut c_void; TEXTURE_COUNT],
+    size: (u32, u32),
+    next: usize,
+}
+
+impl Default for D3d11TextureSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl D3d11TextureSlot {
+    /// 未確保状態のテクスチャスロットを作成する。
+    pub(super) const fn new() -> Self {
+        Self {
+            textures: [std::ptr::null_mut(); TEXTURE_COUNT],
+            size: (0, 0),
+            next: 0,
+        }
+    }
+
+    /// 現在の確保済みテクスチャ寸法 `(width, height)` を返す（未確保時は `(0, 0)`）。
+    pub(super) const fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// RGBA 画像を次のテクスチャへ書き込み、そのテクスチャ（`ID3D11Texture2D*`）を返す。
+    ///
+    /// 寸法変更時は新テクスチャ 2 枚の確保がすべて成功してから旧 2 枚を解放する。
+    pub(super) fn write(
+        &mut self,
+        dev: &D3d11Device,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<*mut c_void, String> {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected_len != Some(rgba.len()) || width == 0 || height == 0 {
+            return Err("RGBA バッファ長が寸法と一致しません".to_string());
+        }
+        if self.size != (width, height) {
+            let mut new_textures = [std::ptr::null_mut(); TEXTURE_COUNT];
+            for slot in &mut new_textures {
+                match dev.create_texture(width, height) {
+                    Ok(tex) => *slot = tex,
+                    Err(e) => {
+                        for created in new_textures {
+                            // SAFETY: 直前に自身が作成したテクスチャのみを解放する。
+                            unsafe { release(created) };
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            self.release_textures();
+            self.textures = new_textures;
+            self.size = (width, height);
+            self.next = 0;
+        }
+        let texture = self.textures[self.next];
+        dev.update_and_flush(texture, width, rgba);
+        self.next = (self.next + 1) % TEXTURE_COUNT;
+        Ok(texture)
+    }
+
+    /// 確保済みのテクスチャ 2 枚を解放し、未確保状態に戻す。
+    pub(super) fn release_textures(&mut self) {
+        for slot in &mut self.textures {
+            // SAFETY: 自身が作成したテクスチャのみを解放する。
+            unsafe { release(*slot) };
+            *slot = std::ptr::null_mut();
+        }
+        self.size = (0, 0);
+        self.next = 0;
+    }
+}
+
+impl Drop for D3d11TextureSlot {
+    fn drop(&mut self) {
+        self.release_textures();
     }
 }
 
@@ -293,19 +332,100 @@ mod tests {
     #[test]
     fn writes_alternate_between_two_textures_when_a_device_is_available() {
         // GPU のない CI 環境ではデバイスを作れないため、その場合は検証を省略する
-        let mut textures = match D3d11PanelTextures::new() {
-            Ok(textures) => textures,
+        let dev = match D3d11Device::new() {
+            Ok(dev) => dev,
             Err(e) => {
                 eprintln!("D3D11 デバイスを作れないため検証を省略します: {e}");
                 return;
             }
         };
+        let mut slot = D3d11TextureSlot::new();
         let rgba = vec![255_u8; 8 * 4 * 4];
-        let first = textures.write(8, 4, &rgba).expect("first write");
-        let second = textures.write(8, 4, &rgba).expect("second write");
-        let third = textures.write(8, 4, &rgba).expect("third write");
+        let first = slot.write(&dev, 8, 4, &rgba).expect("first write");
+        let second = slot.write(&dev, 8, 4, &rgba).expect("second write");
+        let third = slot.write(&dev, 8, 4, &rgba).expect("third write");
         assert_ne!(first, second);
         assert_eq!(first, third);
-        assert!(textures.write(8, 4, &rgba[..10]).is_err());
+        assert!(slot.write(&dev, 8, 4, &rgba[..10]).is_err());
+    }
+
+    #[test]
+    fn shared_device_drives_three_independent_slots_with_resize() {
+        // GPU のない CI 環境ではデバイスを作れないため、その場合は検証を省略する
+        let dev = match D3d11Device::new() {
+            Ok(dev) => dev,
+            Err(e) => {
+                eprintln!("D3D11 デバイスを作れないため検証を省略します: {e}");
+                return;
+            }
+        };
+        let mut main_slot = D3d11TextureSlot::new();
+        let mut info_slot = D3d11TextureSlot::new();
+        let mut cursor_slot = D3d11TextureSlot::new();
+
+        let main_rgba = vec![200_u8; 512 * 484 * 4];
+        let info_rgba = vec![150_u8; 512 * 642 * 4];
+        let cursor_rgba = vec![255_u8; 28 * 28 * 4];
+
+        let m1 = main_slot
+            .write(&dev, 512, 484, &main_rgba)
+            .expect("main write 1");
+        let m2 = main_slot
+            .write(&dev, 512, 484, &main_rgba)
+            .expect("main write 2");
+        let i1 = info_slot
+            .write(&dev, 512, 642, &info_rgba)
+            .expect("info write 1");
+        let i2 = info_slot
+            .write(&dev, 512, 642, &info_rgba)
+            .expect("info write 2");
+        let c1 = cursor_slot
+            .write(&dev, 28, 28, &cursor_rgba)
+            .expect("cursor write 1");
+        let c2 = cursor_slot
+            .write(&dev, 28, 28, &cursor_rgba)
+            .expect("cursor write 2");
+
+        // 各スロットのダブルバッファは独立し、6 枚のポインタがすべて異なること
+        let all = [m1, m2, i1, i2, c1, c2];
+        for (idx, a) in all.iter().enumerate() {
+            for b in &all[idx + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(main_slot.size(), (512, 484));
+        assert_eq!(info_slot.size(), (512, 642));
+        assert_eq!(cursor_slot.size(), (28, 28));
+
+        // info スロットをリサイズしても他スロットのサイズと交互バッファが維持されること
+        let resized_rgba = vec![100_u8; 512 * 320 * 4];
+        let ir1 = info_slot
+            .write(&dev, 512, 320, &resized_rgba)
+            .expect("info resize 1");
+        let ir2 = info_slot
+            .write(&dev, 512, 320, &resized_rgba)
+            .expect("info resize 2");
+        assert_ne!(ir1, ir2);
+        assert_eq!(info_slot.size(), (512, 320));
+        assert_eq!(main_slot.size(), (512, 484));
+        assert_eq!(cursor_slot.size(), (28, 28));
+        assert_eq!(
+            main_slot
+                .write(&dev, 512, 484, &main_rgba)
+                .expect("main write 3"),
+            m1
+        );
+        assert_eq!(
+            cursor_slot
+                .write(&dev, 28, 28, &cursor_rgba)
+                .expect("cursor write 3"),
+            c1
+        );
+
+        // 明示的にスロットをデバイスより先に破棄して安全な解放を確認する
+        drop(cursor_slot);
+        drop(info_slot);
+        drop(main_slot);
+        drop(dev);
     }
 }

@@ -5,9 +5,10 @@ use std::path::Path;
 
 use super::abi::*;
 use super::discovery::*;
+use super::ops::SlotAppearanceCache;
 use super::{
-    INVALID_OVERLAY_HANDLE, MAX_TRACKED_DEVICES, OpenVrSession, PanelTextureState,
-    RuntimeTransport, SessionActiveGuard, TipCacheEntry, VR_APPLICATION_OVERLAY,
+    GpuTexturePool, INVALID_OVERLAY_HANDLE, MAX_TRACKED_DEVICES, OpenVrSession, RuntimeTransport,
+    SessionActiveGuard, TipCacheEntry, VR_APPLICATION_OVERLAY,
 };
 use crate::error::OverlayError;
 
@@ -53,8 +54,9 @@ pub(super) fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession
                     cursor_shown: false,
                     info_handle: INVALID_OVERLAY_HANDLE,
                     info_shown: false,
+                    aux_appearance: [SlotAppearanceCache::default(); 2],
                     tip_cache: [TipCacheEntry::default(); MAX_TRACKED_DEVICES],
-                    panel_texture: PanelTextureState::default(),
+                    gpu_textures: GpuTexturePool::default(),
                     _active_guard: active_guard,
                 });
             }
