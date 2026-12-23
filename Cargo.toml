@@ -1,10 +1,10 @@
 [package]
 name = "toolkit-vr"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["ANKRED"]
-license = "MPL-2.0 OR GPL-3.0-only"
+license = "MPL-2.0"
 repository = "https://github.com/Ank-red/toolkit-vr"
 readme = "README.md"
 description = "SteamVR / OpenVR 向け腕時計型オーバーレイクレート（物理タッチ・腕時計ジェスチャー・複数アプリ競合回避対応）"

@@ -1,10 +1,11 @@
 //! オーバーレイマネージャの公開ハンドル・起動エントリポイント・スレッド停止ガード。
 
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 use super::head_locked::{HandedState, render_head_locked_preview};
+use super::mailbox::WorkerMailbox;
 use super::{OverlayWorker, PREVIEW_TIMEOUT};
 use crate::backend::OverlayBackend;
 use crate::backend::openvr::OpenVrBackend;
@@ -19,12 +20,15 @@ use crate::types::{
 
 /// ワーカースレッド終了・パニック巻き戻し時に `running = false` を確実に設定する RAII ガード。
 struct RunningResetGuard {
+    mailbox: Arc<WorkerMailbox>,
     shared_status: Arc<RwLock<OverlayRuntimeStatus>>,
     shared_diagnostics: Arc<RwLock<Option<OverlayDiagnostics>>>,
 }
 
 impl Drop for RunningResetGuard {
     fn drop(&mut self) {
+        self.mailbox.mark_stopped();
+
         let mut status_guard = match self.shared_status.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -42,48 +46,34 @@ impl Drop for RunningResetGuard {
     }
 }
 
-pub(super) enum WorkerCommand {
-    UpdatePanel(PanelSpec),
-    UpdateConfig(OverlayConfig),
-    SwitchActivePeer(String),
-    RenderPreview(Sender<Result<Vec<u8>, OverlayError>>),
-    Stop,
-}
-
 /// 稼働中オーバーレイへのスレッドセーフな操作ハンドル。
 ///
 /// `Drop` 時にバックグラウンドスレッドと OpenVR リソースを自動で安全停止する。
 pub struct VrOverlayHandle {
-    tx: Sender<WorkerCommand>,
+    mailbox: Arc<WorkerMailbox>,
     shared_status: Arc<RwLock<OverlayRuntimeStatus>>,
     shared_diagnostics: Arc<RwLock<Option<OverlayDiagnostics>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-fn worker_stopped_err() -> OverlayError {
-    OverlayError::Manager("オーバーレイスレッドは停止しています".to_string())
-}
-
 impl VrOverlayHandle {
     /// パネル表示内容（タイトル・バッジ・ボタン定義等）を更新する。
+    ///
+    /// 非ブロッキングの最新 1 フレーム上書きメールボックスへ格納し即リターンする。
     pub fn update_panel(&self, spec: PanelSpec) -> Result<(), OverlayError> {
-        self.tx
-            .send(WorkerCommand::UpdatePanel(spec))
-            .map_err(|_| worker_stopped_err())
+        self.mailbox.send_panel(spec).map(|_| ())
     }
 
     /// 動作設定（装着プリセット・共存モード・チラ見設定等）を更新する。
+    ///
+    /// 非ブロッキングの最新 1 フレーム上書きメールボックスへ格納し即リターンする。
     pub fn update_config(&self, config: OverlayConfig) -> Result<(), OverlayError> {
-        self.tx
-            .send(WorkerCommand::UpdateConfig(config))
-            .map_err(|_| worker_stopped_err())
+        self.mailbox.send_config(config).map(|_| ())
     }
 
     /// 同一手上のアクティブアプリを指定 ID へ切り替える。
     pub fn switch_active_peer(&self, target_app_id: String) -> Result<(), OverlayError> {
-        self.tx
-            .send(WorkerCommand::SwitchActivePeer(target_app_id))
-            .map_err(|_| worker_stopped_err())
+        self.mailbox.send_switch_peer(target_app_id).map(|_| ())
     }
 
     /// 現在のランタイム状態スナップショットを取得する。
@@ -105,9 +95,7 @@ impl VrOverlayHandle {
     /// 現在のパネル描画内容を PNG バイト列として取得する（デスクトップ UI プレビュー用）。
     pub fn render_preview_png(&self) -> Result<Vec<u8>, OverlayError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(WorkerCommand::RenderPreview(reply_tx))
-            .map_err(|_| worker_stopped_err())?;
+        self.mailbox.request_preview(reply_tx)?;
         reply_rx.recv_timeout(PREVIEW_TIMEOUT).map_err(|_| {
             OverlayError::Manager("プレビュー PNG の生成がタイムアウトしました".to_string())
         })?
@@ -115,7 +103,7 @@ impl VrOverlayHandle {
 
     /// オーバーレイを停止し、バックグラウンドスレッドの終了を待機する。
     pub fn stop(&self) {
-        let _ = self.tx.send(WorkerCommand::Stop);
+        self.mailbox.request_stop();
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
         {
@@ -192,11 +180,14 @@ impl VrOverlayManager {
         let initial_mount_preset = config.mount_preset;
 
         let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
-        let (tx, rx) = mpsc::channel();
+        let mailbox = Arc::new(WorkerMailbox::new());
+        let worker_mailbox = Arc::clone(&mailbox);
+        let guard_mailbox = Arc::clone(&mailbox);
         let join = thread::Builder::new()
             .name(format!("toolkit-vr-{}", identity.app_id))
             .spawn(move || {
                 let _running_guard = RunningResetGuard {
+                    mailbox: guard_mailbox,
                     shared_status: guard_status,
                     shared_diagnostics: guard_diagnostics,
                 };
@@ -215,6 +206,12 @@ impl VrOverlayManager {
                     shared_diagnostics: worker_diagnostics,
                     last_status: initial_status,
                     last_targets: Vec::new(),
+                    applied_panel_gen: 0,
+                    applied_config_gen: 0,
+                    panel_content_gen: 1,
+                    uploaded_panel_gen: 0,
+                    info_content_gen: 1,
+                    uploaded_info_gen: 0,
                     panel_dirty: true,
                     cursor_dirty: true,
                     urgent_upload: true,
@@ -248,6 +245,7 @@ impl VrOverlayManager {
                     info_overlay_ready: None,
                     info_dirty: true,
                     cached_info_panel: None,
+                    last_info_upload: None,
                     last_info_pose_sent: None,
                     consecutive_upload_errors: 0,
                     last_upload_error_at: None,
@@ -255,12 +253,12 @@ impl VrOverlayManager {
                     hud_prev_pressed: HandedState::new(false, false),
                     hud_pointer_hand: None,
                 };
-                worker.run(rx);
+                worker.run(&worker_mailbox);
             })
             .map_err(|e| OverlayError::Manager(format!("スレッド起動失敗: {e}")))?;
 
         Ok(VrOverlayHandle {
-            tx,
+            mailbox,
             shared_status,
             shared_diagnostics,
             worker: Mutex::new(Some(join)),

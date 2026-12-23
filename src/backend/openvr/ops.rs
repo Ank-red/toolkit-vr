@@ -204,6 +204,52 @@ pub(super) fn read_trigger_value(sess: &OpenVrSession, device_index: u32) -> f32
     trigger_value_from_state(&state)
 }
 
+/// 1 ティック・1 オーバーレイハンドルあたりのイベント排出上限件数。
+pub(super) const MAX_OVERLAY_EVENTS_PER_TICK: usize = 64;
+
+/// `PollNextOverlayEvent` を上限件数付きで呼び出し、内部イベントキューを排出する。
+pub(super) fn drain_overlay_events_with(
+    poll_fn: PollNextOverlayEventFn,
+    handle: u64,
+    max_events: usize,
+) -> usize {
+    if handle == INVALID_OVERLAY_HANDLE || max_events == 0 {
+        return 0;
+    }
+    let event_size = u32::try_from(std::mem::size_of::<VrEvent>()).unwrap_or(u32::MAX);
+    let mut event = VrEvent::default();
+    let mut drained = 0_usize;
+    for _ in 0..max_events {
+        // SAFETY: 有効なオーバーレイハンドル、`VrEvent` バッファ、構造体サイズを渡す。
+        let has_event = unsafe { poll_fn(handle, &mut event, event_size) };
+        if has_event == 0 {
+            break;
+        }
+        drained += 1;
+    }
+    drained
+}
+
+/// SteamVR が HMD 出力に利用中の GPU アダプタ識別ヒントを取得する。
+#[cfg(windows)]
+fn query_hmd_adapter_hint(sess: &OpenVrSession) -> super::super::d3d11::AdapterHint {
+    let mut raw_luid = 0_u64;
+    if let Some(get_output_device) = sess.system.get_output_device {
+        // SAFETY: DirectX テクスチャ種別を指定し、出力先ポインタにアダプタ LUID を受け取る。
+        unsafe {
+            get_output_device(&mut raw_luid, TEXTURE_TYPE_DIRECTX, std::ptr::null_mut());
+        }
+    }
+    let mut raw_index = -1_i32;
+    if let Some(get_dxgi_output_info) = sess.system.get_dxgi_output_info {
+        // SAFETY: 有効な `i32` 出力ポインタに DXGI アダプタインデックスを受け取る。
+        unsafe {
+            get_dxgi_output_info(&mut raw_index);
+        }
+    }
+    super::super::d3d11::AdapterHint::from_raw(raw_luid, raw_index)
+}
+
 /// 指定スロットの画像を共有 D3D11 デバイスのテクスチャへ書き込み `SetOverlayTexture` で渡す。
 ///
 /// 渡せた場合は `true`。初期化や受け渡しに失敗した場合は以後該当経路を使わず `false` を返す
@@ -220,12 +266,18 @@ pub(super) fn upload_via_gpu_texture(
     let slot_idx = slot.index();
     let clear_texture = sess.overlay.clear_texture;
     let set_texture = sess.overlay.set_texture;
+    let adapter_hint = sess
+        .gpu_textures
+        .device
+        .is_none()
+        .then(|| query_hmd_adapter_hint(sess));
     let pool = &mut sess.gpu_textures;
     if pool.disabled || pool.slot_disabled[slot_idx] {
         return false;
     }
     if pool.device.is_none() {
-        match super::super::d3d11::D3d11Device::new() {
+        let hint = adapter_hint.unwrap_or_default();
+        match super::super::d3d11::D3d11Device::new_with_adapter_hint(hint) {
             Ok(dev) => pool.device = Some(dev),
             Err(e) => {
                 eprintln!("[toolkit-vr] GPU テクスチャを使えないため従来方式で表示します: {e}");

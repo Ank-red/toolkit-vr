@@ -50,6 +50,12 @@ fn overlay_config_deserializes_legacy_json_with_defaults() {
     assert!(!parsed.diagnostics_enabled);
     assert!(parsed.diagnostics_log_path.is_none());
     assert!(parsed.font_path.is_none());
+    assert!(parsed.max_upload_hz.is_none());
+    assert_eq!(parsed.sanitized_max_upload_hz(), DEFAULT_MAX_UPLOAD_HZ);
+    assert_eq!(
+        parsed.min_upload_interval(),
+        std::time::Duration::from_millis(34)
+    );
     // 旧形式の押し込み判定項目は無視し、指先オフセットは光線始点として引き継ぐ
     assert!((parsed.touch.ray_max_distance_m - 0.60).abs() < 1e-6);
     assert!((parsed.touch.pointer_offset_m[2] - (-0.055)).abs() < 1e-6);
@@ -200,6 +206,24 @@ fn config_sanitization_clamps_non_finite_and_out_of_range_values() {
 
     assert!((cfg.sanitized_width_m() - 0.145).abs() < 1e-6);
     assert!((cfg.sanitized_alpha() - 0.94).abs() < 1e-6);
+
+    let mut hz_cfg = OverlayConfig {
+        max_upload_hz: Some(0),
+        ..OverlayConfig::default()
+    };
+    assert_eq!(hz_cfg.sanitized_max_upload_hz(), DEFAULT_MAX_UPLOAD_HZ);
+    hz_cfg.max_upload_hz = Some(240);
+    assert_eq!(hz_cfg.sanitized_max_upload_hz(), 60);
+    assert_eq!(
+        hz_cfg.min_upload_interval(),
+        std::time::Duration::from_millis(17)
+    );
+    hz_cfg.max_upload_hz = Some(10);
+    assert_eq!(hz_cfg.sanitized_max_upload_hz(), 10);
+    assert_eq!(
+        hz_cfg.min_upload_interval(),
+        std::time::Duration::from_millis(100)
+    );
 
     let off = cfg.custom_offset.sanitized();
     assert_eq!(off.x_m, 0.0);

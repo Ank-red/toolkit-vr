@@ -6,16 +6,16 @@
 mod diagnostics_log;
 mod handle;
 mod head_locked;
+mod mailbox;
 mod present;
 
 pub use handle::{VrOverlayHandle, VrOverlayManager};
 
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use handle::WorkerCommand;
 use head_locked::{HandedState, render_head_locked_preview};
+use mailbox::{MailboxBatch, WorkerMailbox};
 use present::{DiagnosticsFrameInput, peers_differ_visibly, pointer_hit, pointer_ray_pose};
 
 use crate::backend::{OverlayBackend, OverlaySlot};
@@ -67,6 +67,18 @@ struct OverlayWorker<B, F> {
     shared_diagnostics: Arc<RwLock<Option<OverlayDiagnostics>>>,
     last_status: OverlayRuntimeStatus,
     last_targets: Vec<TouchTarget>,
+    /// 最後に適用したパネル更新の世代番号。
+    applied_panel_gen: u64,
+    /// 最後に適用した設定更新の世代番号。
+    applied_config_gen: u64,
+    /// メインパネル内容の単調増加世代番号。
+    panel_content_gen: u64,
+    /// メインパネルで最後に転送成功した世代番号。
+    uploaded_panel_gen: u64,
+    /// 情報欄内容の単調増加世代番号。
+    info_content_gen: u64,
+    /// 情報欄で最後に転送成功した世代番号。
+    uploaded_info_gen: u64,
     panel_dirty: bool,
     cursor_dirty: bool,
     urgent_upload: bool,
@@ -99,6 +111,8 @@ struct OverlayWorker<B, F> {
     info_dirty: bool,
     /// 情報欄の描画キャッシュ `(alpha.to_bits(), panel)`
     cached_info_panel: Option<(u32, RenderedPanel)>,
+    /// 情報欄へ最後にテクスチャ転送成功した時刻（更新上限スロットリング用）
+    last_info_upload: Option<Instant>,
     /// 情報欄オーバーレイへ最後に送った HMD 基準姿勢（非表示中は `None`）
     last_info_pose_sent: Option<Mat34>,
     /// 連続したテクスチャ転送失敗回数（成功時・接続リセット時に 0 へ戻る）
@@ -118,7 +132,7 @@ where
     B: OverlayBackend,
     F: Fn(OverlayEvent),
 {
-    fn run(&mut self, rx: Receiver<WorkerCommand>) {
+    fn run(&mut self, mailbox: &WorkerMailbox) {
         // 初回ピア登録と初期ヒットボックス構築（視界固定時は手首の取り合いに加わらない）
         if !self.is_head_locked() {
             self.last_peer_snapshot = self
@@ -129,34 +143,30 @@ where
         self.last_targets = initial_base.targets.clone();
         self.cached_base_panel = Some(initial_base);
 
-        let mut running = true;
-        while running {
-            if !self.drain_commands(&rx) {
+        let mut next_tick_at = Instant::now();
+        loop {
+            let batch = mailbox.take_batch();
+            if !self.apply_mailbox_batch(batch) {
                 break;
             }
 
             let now = Instant::now();
-            self.step_frame(now);
-
-            let wait = if self.backend.is_connected() {
-                ACTIVE_TICK
-            } else {
-                IDLE_TICK
-            };
-            match rx.recv_timeout(wait) {
-                Ok(cmd) => {
-                    if !self.handle_command(cmd) {
-                        running = false;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    running = false;
-                }
+            if now >= next_tick_at {
+                self.step_frame(now);
+                let wait = if self.backend.is_connected() {
+                    ACTIVE_TICK
+                } else {
+                    IDLE_TICK
+                };
+                next_tick_at = Instant::now() + wait;
             }
+
+            let remaining = next_tick_at.saturating_duration_since(Instant::now());
+            mailbox.wait_until_next_tick(remaining);
         }
 
         // 終了時の安全なリソース後始末
+        mailbox.mark_stopped();
         self.backend.disconnect();
         self.coordinator.cleanup();
         self.write_shared_diagnostics(None);
@@ -181,88 +191,116 @@ where
         self.publish_status(stopped_status);
     }
 
-    fn drain_commands(&mut self, rx: &Receiver<WorkerCommand>) -> bool {
-        while let Ok(cmd) = rx.try_recv() {
-            if !self.handle_command(cmd) {
-                return false;
+    /// メールボックスから回収した最新更新を適用し、継続可否を返す。
+    ///
+    /// プレビュー生成前に最新のパネル・設定を反映し、全バイト `==` 比較を行わず
+    /// 単調増加の世代番号のみで O(1) 判定する。
+    fn apply_mailbox_batch(&mut self, batch: MailboxBatch) -> bool {
+        if batch.stop_requested {
+            for reply in batch.previews {
+                let _ = reply.send(Err(mailbox::worker_stopped_err()));
             }
+            return false;
+        }
+        if let Some((generation, spec)) = batch.panel {
+            self.apply_panel_update(generation, spec);
+        }
+        if let Some((generation, config)) = batch.config {
+            self.apply_config_update(generation, config);
+        }
+        if let Some(target_id) = batch.switch_peer {
+            self.apply_switch_active_peer(target_id);
+        }
+        for reply in batch.previews {
+            let res = if self.is_head_locked() {
+                let rendered = render_head_locked_preview(
+                    &self.renderer,
+                    &self.spec,
+                    &self.config,
+                    self.last_hovered_id.as_deref(),
+                );
+                self.renderer.encode_png(&rendered)
+            } else {
+                let rendered = self.render_current_panel();
+                self.last_targets = rendered.targets.clone();
+                self.renderer.encode_png(&rendered)
+            };
+            let _ = reply.send(res);
         }
         true
     }
 
-    fn handle_command(&mut self, cmd: WorkerCommand) -> bool {
-        match cmd {
-            WorkerCommand::UpdatePanel(spec) => {
-                if self.spec != spec {
-                    self.spec = spec;
-                    self.panel_dirty = true;
-                    self.info_dirty = true;
-                    self.cached_info_panel = None;
-                }
-                true
-            }
-            WorkerCommand::UpdateConfig(config) => {
-                if self.config != config {
-                    let font_changed = self.config.font_path != config.font_path;
-                    let mount_changed = self.config.mount_preset != config.mount_preset;
-                    self.config = config;
-                    if mount_changed {
-                        self.last_auto_evaded = false;
-                        self.last_effective_mount_preset = self.config.mount_preset;
-                    }
-                    if font_changed {
-                        self.renderer =
-                            PanelRenderer::with_font_path(self.config.font_path.as_deref());
-                    }
-                    if !self.config.diagnostics_enabled {
-                        self.cached_diagnostics_summary = None;
-                        self.write_shared_diagnostics(None);
-                    }
-                    self.last_diagnostics_emit = None;
-                    self.panel_dirty = true;
-                    self.info_dirty = true;
-                    self.cached_info_panel = None;
-                    self.overlay_props_dirty = true;
-                }
-                true
-            }
-            WorkerCommand::SwitchActivePeer(target_id) => {
-                if self.is_head_locked() {
-                    return true;
-                }
-                let (effective_preset, _, _) =
-                    self.effective_mount_state(self.last_interaction_locked);
-                let hand = effective_preset.hand_side();
-                let res = self
-                    .coordinator
-                    .set_active_peer(hand, &target_id, now_unix_ms());
-                if res.is_ok() {
-                    self.panel_dirty = true;
-                    (self.on_event)(OverlayEvent::ActivePeerChanged {
-                        active_app_id: target_id,
-                    });
-                }
-                true
-            }
-            WorkerCommand::RenderPreview(reply) => {
-                let res = if self.is_head_locked() {
-                    let rendered = render_head_locked_preview(
-                        &self.renderer,
-                        &self.spec,
-                        &self.config,
-                        self.last_hovered_id.as_deref(),
-                    );
-                    self.renderer.encode_png(&rendered)
-                } else {
-                    let rendered = self.render_current_panel();
-                    self.last_targets = rendered.targets.clone();
-                    self.renderer.encode_png(&rendered)
-                };
-                let _ = reply.send(res);
-                true
-            }
-            WorkerCommand::Stop => false,
+    /// メインパネルの内容が更新されたことを O(1) の世代番号更新で記録する。
+    pub(super) fn mark_panel_dirty(&mut self) {
+        self.panel_dirty = true;
+        self.panel_content_gen = self.panel_content_gen.wrapping_add(1).max(1);
+    }
+
+    /// 情報欄の内容が更新されたことを O(1) の世代番号更新で記録する。
+    pub(super) fn mark_info_dirty(&mut self) {
+        self.info_dirty = true;
+        self.info_content_gen = self.info_content_gen.wrapping_add(1).max(1);
+        self.cached_info_panel = None;
+    }
+
+    /// パネル更新を世代番号で O(1) 判定して反映する（旧バイト列の全体比較を行わない）。
+    pub(super) fn apply_panel_update(&mut self, generation: u64, spec: PanelSpec) {
+        if generation == self.applied_panel_gen {
+            return;
         }
+        self.applied_panel_gen = generation;
+        self.spec = spec;
+        self.mark_panel_dirty();
+        self.mark_info_dirty();
+    }
+
+    /// 設定更新を世代番号で O(1) 判定して反映する。
+    pub(super) fn apply_config_update(&mut self, generation: u64, config: OverlayConfig) {
+        if generation == self.applied_config_gen {
+            return;
+        }
+        self.applied_config_gen = generation;
+        let font_changed = self.config.font_path != config.font_path;
+        let mount_changed = self.config.mount_preset != config.mount_preset;
+        self.config = config;
+        if mount_changed {
+            self.last_auto_evaded = false;
+            self.last_effective_mount_preset = self.config.mount_preset;
+        }
+        if font_changed {
+            self.renderer = PanelRenderer::with_font_path(self.config.font_path.as_deref());
+        }
+        if !self.config.diagnostics_enabled {
+            self.cached_diagnostics_summary = None;
+            self.write_shared_diagnostics(None);
+        }
+        self.last_diagnostics_emit = None;
+        self.mark_panel_dirty();
+        self.mark_info_dirty();
+        self.overlay_props_dirty = true;
+    }
+
+    fn apply_switch_active_peer(&mut self, target_id: String) {
+        if self.is_head_locked() {
+            return;
+        }
+        let (effective_preset, _, _) = self.effective_mount_state(self.last_interaction_locked);
+        let hand = effective_preset.hand_side();
+        let res = self
+            .coordinator
+            .set_active_peer(hand, &target_id, now_unix_ms());
+        if res.is_ok() {
+            self.mark_panel_dirty();
+            (self.on_event)(OverlayEvent::ActivePeerChanged {
+                active_app_id: target_id,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn apply_test_config(&mut self, config: OverlayConfig) {
+        let next_gen = self.applied_config_gen.wrapping_add(1).max(1);
+        self.apply_config_update(next_gen, config);
     }
 
     /// 視界固定で表示する設定かどうかを返す。
@@ -417,6 +455,8 @@ where
                 return;
             }
         };
+        // OpenVR 内部イベントキュー溢れによる長時間稼働ハングを防止する（上限件数ガード付き）
+        let _ = self.backend.drain_events();
 
         // 3. 定期的な外部オーバーレイ（OVR Toolkit / XSOverlay / VRCX 等）干渉プローブ
         let should_probe = self
@@ -429,7 +469,7 @@ where
                 .detect_external_overlays(&self.config.extra_external_keys);
             if conflicts != self.external_conflicts {
                 self.external_conflicts = conflicts;
-                self.panel_dirty = true;
+                self.mark_panel_dirty();
             }
         }
 
@@ -491,7 +531,7 @@ where
         if effective_mount_preset != self.last_effective_mount_preset
             || auto_evaded != self.last_auto_evaded
         {
-            self.panel_dirty = true;
+            self.mark_panel_dirty();
             self.last_effective_mount_preset = effective_mount_preset;
             self.last_auto_evaded = auto_evaded;
         }
@@ -502,7 +542,7 @@ where
         if peers_differ_visibly(&peer_snap.peers, &prev_peers)
             || peer_snap.active_app_id != prev_active
         {
-            self.panel_dirty = true;
+            self.mark_panel_dirty();
         }
         self.last_peer_snapshot = peer_snap;
 

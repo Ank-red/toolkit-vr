@@ -21,7 +21,7 @@ use libloading::Library;
 use abi::*;
 use connect::connect_openvr;
 #[cfg(test)]
-use connect::resolve_overlay_api;
+use connect::{resolve_overlay_api, resolve_system_api};
 #[cfg(target_os = "windows")]
 pub(super) use discovery::load_system_library;
 #[cfg(test)]
@@ -190,7 +190,8 @@ struct OpenVrSession {
     _active_guard: SessionActiveGuard,
 }
 
-// SAFETY: `OpenVrSession` は単一の専用ワーカースレッドからのみ排他利用される。
+// SAFETY: `OpenVrSession` と内部の `D3d11Device` / `ID3D11DeviceContext` は、
+// 単一の専用ワーカースレッドからのみ生成・利用・破棄される（クロススレッド共有しない）。
 unsafe impl Send for OpenVrSession {}
 
 impl Drop for OpenVrSession {
@@ -598,6 +599,20 @@ impl OverlayBackend for OpenVrBackend {
             }
         }
         detected
+    }
+
+    fn drain_events(&mut self) -> usize {
+        let Some(sess) = self.session.as_ref() else {
+            return 0;
+        };
+        let Some(poll_fn) = sess.overlay.poll_next_overlay_event else {
+            return 0;
+        };
+        let mut total = 0_usize;
+        for handle in [sess.overlay_handle, sess.cursor_handle, sess.info_handle] {
+            total += drain_overlay_events_with(poll_fn, handle, MAX_OVERLAY_EVENTS_PER_TICK);
+        }
+        total
     }
 }
 

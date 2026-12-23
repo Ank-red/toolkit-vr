@@ -157,6 +157,33 @@ pub(super) type ClientCoreGetGenericInterfaceFn = unsafe extern "system" fn(
     pe_error: *mut i32,
 ) -> *mut c_void;
 
+/// OpenVR `VREvent_t` C-ABI 構造体（オーバーレイイベント排出用）。
+///
+/// Linux / macOS の OpenVR SDK は 4 バイト境界で詰めて定義しているため合わせる。
+/// `VREvent_Data_t`（`VREvent_Reserved_t` = `uint64_t[6]` = 48 バイト）により、
+/// Windows x64 は自然境界で 64 バイト、Linux / macOS は 60 バイトとなる。
+#[cfg_attr(not(windows), repr(C, packed(4)))]
+#[cfg_attr(windows, repr(C))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct VrEvent {
+    /// イベント種別（`EVREventType`）。
+    pub(super) _event_type: u32,
+    /// 関連デバイス番号（`TrackedDeviceIndex_t`）。
+    pub(super) _tracked_device_index: u32,
+    /// イベント発生からの経過秒数。
+    pub(super) _event_age_seconds: f32,
+    /// イベント固有ペイロード（`VREvent_Data_t` = 48 バイト）。
+    pub(super) _data: [u64; 6],
+}
+
+/// `IVRSystem::GetDXGIOutputInfo` 関数ポインタ型。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) type GetDxgiOutputInfoFn = unsafe extern "system" fn(pn_adapter_index: *mut i32);
+/// `IVRSystem::GetOutputDevice` 関数ポインタ型。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) type GetOutputDeviceFn =
+    unsafe extern "system" fn(pn_device: *mut u64, texture_type: i32, p_instance: *mut c_void);
+
 /// `IVRSystem::GetDeviceToAbsoluteTrackingPose` 関数ポインタ型。
 pub(super) type GetDeviceToAbsoluteTrackingPoseFn = unsafe extern "system" fn(
     e_origin: i32,
@@ -238,6 +265,14 @@ pub(super) type SetOverlayTransformTrackedDeviceRelativeFn = unsafe extern "syst
 pub(super) type ShowOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
 /// `IVROverlay::HideOverlay` 関数ポインタ型。
 pub(super) type HideOverlayFn = unsafe extern "system" fn(ul_overlay_handle: u64) -> i32;
+/// `IVROverlay::PollNextOverlayEvent` 関数ポインタ型。
+///
+/// C++ の `bool` 戻り値は 1 バイトとして受け取り、Rust 側で `!= 0` 判定する。
+pub(super) type PollNextOverlayEventFn = unsafe extern "system" fn(
+    ul_overlay_handle: u64,
+    p_event: *mut VrEvent,
+    uncb_vr_event: u32,
+) -> u8;
 /// `IVROverlay::SetOverlayInputMethod` 関数ポインタ型。
 pub(super) type SetOverlayInputMethodFn =
     unsafe extern "system" fn(ul_overlay_handle: u64, e_input_method: i32) -> i32;
@@ -273,6 +308,10 @@ pub(super) struct VrClientCoreVtable {
 pub(super) struct SystemSlots {
     /// `FnTable:IVRSystem_XXX` インタフェースバージョン文字列。
     pub(super) version: &'static str,
+    /// `GetDXGIOutputInfo` のスロット番号。
+    pub(super) get_dxgi_output_info: usize,
+    /// `GetOutputDevice` のスロット番号。
+    pub(super) get_output_device: usize,
     /// `GetDeviceToAbsoluteTrackingPose` のスロット番号。
     pub(super) get_device_to_absolute_tracking_pose: usize,
     /// `GetTrackedDeviceIndexForControllerRole` のスロット番号。
@@ -312,6 +351,8 @@ pub(super) struct OverlaySlots {
     pub(super) show_overlay: usize,
     /// `HideOverlay` のスロット番号。
     pub(super) hide_overlay: usize,
+    /// `PollNextOverlayEvent` のスロット番号。
+    pub(super) poll_next_overlay_event: usize,
     /// `SetOverlayInputMethod` のスロット番号。
     pub(super) set_overlay_input_method: usize,
     /// `SetOverlayTexture` のスロット番号。
@@ -325,6 +366,8 @@ pub(super) struct OverlaySlots {
 /// OpenVR `IVRSystem_026`（SteamVR 2.x 現行）の `VR_IVRSystem_FnTable` スロット番号。
 ///
 /// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
+/// -  8: `GetDXGIOutputInfo`
+/// -  9: `GetOutputDevice`
 /// - 12: `GetDeviceToAbsoluteTrackingPose`
 /// - 18: `GetTrackedDeviceIndexForControllerRole`
 /// - 28: `GetStringTrackedDeviceProperty`
@@ -332,6 +375,8 @@ pub(super) struct OverlaySlots {
 /// - 39: `TriggerHapticPulse`
 pub(super) const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_026",
+    get_dxgi_output_info: 8,
+    get_output_device: 9,
     get_device_to_absolute_tracking_pose: 12,
     get_tracked_device_index_for_controller_role: 18,
     get_string_tracked_device_property: 28,
@@ -342,6 +387,8 @@ pub(super) const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
 /// OpenVR `IVRSystem_022`（旧 SteamVR フォールバック）の `VR_IVRSystem_FnTable` スロット番号。
 ///
 /// OpenVR C-API (`openvr_capi.h`) のメソッド宣言順に基づく 0 始まりの関数ポインタ添字:
+/// -  7: `GetDXGIOutputInfo`
+/// -  8: `GetOutputDevice`
 /// - 11: `GetDeviceToAbsoluteTrackingPose`
 /// - 17: `GetTrackedDeviceIndexForControllerRole`
 /// - 27: `GetStringTrackedDeviceProperty`
@@ -349,6 +396,8 @@ pub(super) const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
 /// - 35: `TriggerHapticPulse`
 pub(super) const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
     version: "FnTable:IVRSystem_022",
+    get_dxgi_output_info: 7,
+    get_output_device: 8,
     get_device_to_absolute_tracking_pose: 11,
     get_tracked_device_index_for_controller_role: 17,
     get_string_tracked_device_property: 27,
@@ -370,6 +419,7 @@ pub(super) const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
 /// - 35: `SetOverlayTransformTrackedDeviceRelative`
 /// - 43: `ShowOverlay`（`027` からの +2 シフト）
 /// - 44: `HideOverlay`
+/// - 48: `PollNextOverlayEvent`
 /// - 50: `SetOverlayInputMethod`
 /// - 60: `SetOverlayTexture`
 /// - 61: `ClearOverlayTexture`
@@ -387,6 +437,7 @@ pub(super) const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
     set_overlay_transform_tracked_device_relative: 35,
     show_overlay: 43,
     hide_overlay: 44,
+    poll_next_overlay_event: 48,
     set_overlay_input_method: 50,
     set_overlay_texture: 60,
     clear_overlay_texture: 61,
@@ -407,6 +458,7 @@ pub(super) const OVERLAY_SLOTS_028: OverlaySlots = OverlaySlots {
 /// - 34: `SetOverlayTransformTrackedDeviceRelative`
 /// - 41: `ShowOverlay`
 /// - 42: `HideOverlay`
+/// - 46: `PollNextOverlayEvent`
 /// - 48: `SetOverlayInputMethod`
 /// - 58: `SetOverlayTexture`
 /// - 59: `ClearOverlayTexture`
@@ -424,6 +476,7 @@ pub(super) const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     set_overlay_transform_tracked_device_relative: 34,
     show_overlay: 41,
     hide_overlay: 42,
+    poll_next_overlay_event: 46,
     set_overlay_input_method: 48,
     set_overlay_texture: 58,
     clear_overlay_texture: 59,
@@ -437,6 +490,12 @@ pub(super) const RENDER_MODELS_GET_COMPONENT_STATE_SLOT: usize = 14;
 
 /// 解決済みの `IVRSystem` 関数ポインタ群。
 pub(super) struct SystemApi {
+    /// DXGI アダプタインデックスを取得する（任意・非致命的）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) get_dxgi_output_info: Option<GetDxgiOutputInfoFn>,
+    /// 出力 GPU デバイス（D3D ではアダプタ LUID）を取得する（任意・非致命的）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) get_output_device: Option<GetOutputDeviceFn>,
     /// 全デバイスのトラッキング姿勢を取得する。
     pub(super) get_poses: GetDeviceToAbsoluteTrackingPoseFn,
     /// ロール（左右手）に対応するデバイス番号を取得する。
@@ -479,6 +538,8 @@ pub(super) struct OverlayApi {
     pub(super) show: ShowOverlayFn,
     /// オーバーレイを非表示にする。
     pub(super) hide: HideOverlayFn,
+    /// オーバーレイイベントキューから次のイベントを取り出す（任意・非致命的）。
+    pub(super) poll_next_overlay_event: Option<PollNextOverlayEventFn>,
     /// 入力方式を設定する。
     pub(super) set_input_method: SetOverlayInputMethodFn,
     /// GPU テクスチャを設定する。
