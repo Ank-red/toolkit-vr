@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::mpsc;
 
 use super::diagnostics_log::{MAX_DIAGNOSTICS_LOG_BYTES, append_diagnostics_log};
 use super::present::{peers_differ_visibly, pointer_hit, pointer_ray_pose};
@@ -155,6 +156,7 @@ struct MockBackend {
     info_pose: Option<Mat34>,
     connect_calls: u32,
     disconnect_calls: u32,
+    drain_events_calls: u32,
     last_alpha: Option<f32>,
     last_visible: Option<bool>,
 }
@@ -183,6 +185,7 @@ impl MockBackend {
             info_pose: None,
             connect_calls: 0,
             disconnect_calls: 0,
+            drain_events_calls: 0,
             last_alpha: None,
             last_visible: None,
         }
@@ -328,6 +331,11 @@ impl OverlayBackend for MockBackend {
     fn detect_external_overlays(&mut self, _extra_keys: &[String]) -> Vec<String> {
         self.external_conflicts.clone()
     }
+
+    fn drain_events(&mut self) -> usize {
+        self.drain_events_calls = self.drain_events_calls.saturating_add(1);
+        0
+    }
 }
 
 fn make_test_worker(
@@ -404,6 +412,12 @@ fn make_test_worker(
         shared_diagnostics,
         last_status: initial_status,
         last_targets: Vec::new(),
+        applied_panel_gen: 0,
+        applied_config_gen: 0,
+        panel_content_gen: 1,
+        uploaded_panel_gen: 0,
+        info_content_gen: 1,
+        uploaded_info_gen: 0,
         panel_dirty: true,
         cursor_dirty: true,
         urgent_upload: true,
@@ -437,6 +451,7 @@ fn make_test_worker(
         info_overlay_ready: None,
         info_dirty: true,
         cached_info_panel: None,
+        last_info_upload: None,
         last_info_pose_sent: None,
         consecutive_upload_errors: 0,
         last_upload_error_at: None,
@@ -649,19 +664,19 @@ fn head_locked_panel_follows_head_and_leaves_wrist_coordination() {
     // 情報欄を表示しない設定にすると隠す
     let mut hidden = config.clone();
     hidden.head_locked.info_position = HudInfoPosition::Hidden;
-    worker.handle_command(WorkerCommand::UpdateConfig(hidden));
+    worker.apply_test_config(hidden);
     worker.step_frame(Instant::now());
     assert!(worker.backend.info_pose.is_none());
 
     // 情報欄を表示したまま手首へ戻すと、情報欄を隠して手首のコントローラ基準へ戻る
-    worker.handle_command(WorkerCommand::UpdateConfig(config.clone()));
+    worker.apply_test_config(config.clone());
     worker.step_frame(Instant::now());
     assert!(worker.backend.info_pose.is_some());
     let wrist = OverlayConfig {
         placement: PanelPlacement::Wrist,
         ..config
     };
-    worker.handle_command(WorkerCommand::UpdateConfig(wrist));
+    worker.apply_test_config(wrist);
     worker.step_frame(Instant::now());
     assert!(worker.backend.info_pose.is_none());
     assert_eq!(worker.backend.last_transform_device, Some(1));
@@ -711,7 +726,7 @@ fn head_locked_buttons_press_with_either_hand_unless_restricted() {
     // 右手だけに限定すると、左手では押せない
     let mut right_only = config.clone();
     right_only.head_locked.pointer_hand = crate::types::PointerHand::Right;
-    worker.handle_command(WorkerCommand::UpdateConfig(right_only));
+    worker.apply_test_config(right_only);
     worker.backend.tracking.right_trigger = 0.0;
     worker.backend.tracking.right_pose = Some(idle_right);
     worker.backend.tracking.left_pose = Some(aim(0.5, 0.5));
@@ -834,7 +849,7 @@ fn switch_active_peer_is_ignored_while_head_locked() {
         .flatten()
         .collect();
 
-    worker.handle_command(WorkerCommand::SwitchActivePeer("other-app".to_string()));
+    worker.apply_switch_active_peer("other-app".to_string());
 
     assert_eq!(worker.last_peer_snapshot.active_app_id, before_active);
     let after_files: Vec<_> = std::fs::read_dir(&test_dir)
@@ -950,7 +965,7 @@ fn head_locked_passive_mode_hides_buttons_skips_pointer_and_shows_info_only() {
     let mut opposite = config.clone();
     opposite.head_locked.info_position = HudInfoPosition::OppositeSide;
     let opp_pose = crate::math::compute_head_locked_info_only_pose(&opposite.head_locked);
-    worker.handle_command(WorkerCommand::UpdateConfig(opposite));
+    worker.apply_test_config(opposite);
     worker.step_frame(Instant::now());
     assert_eq!(worker.backend.info_pose, opp_pose);
 
@@ -1296,7 +1311,7 @@ fn diagnostics_mode_populates_accessor_summary_and_writes_log_files() {
     // JSONL 出力モード切替とパストラバーサル拒否確認
     let mut jsonl_cfg = worker.config.clone();
     jsonl_cfg.diagnostics_log_path = Some(jsonl_log.to_string_lossy().to_string());
-    assert!(worker.handle_command(WorkerCommand::UpdateConfig(jsonl_cfg)));
+    worker.apply_test_config(jsonl_cfg);
     worker.step_frame(t0 + Duration::from_millis(250));
     let jsonl_contents = std::fs::read_to_string(&jsonl_log).expect("read jsonl log");
     let parsed_line: OverlayDiagnostics =
@@ -1305,7 +1320,7 @@ fn diagnostics_mode_populates_accessor_summary_and_writes_log_files() {
 
     let mut bad_cfg = worker.config.clone();
     bad_cfg.diagnostics_log_path = Some("../escape.log".to_string());
-    assert!(worker.handle_command(WorkerCommand::UpdateConfig(bad_cfg)));
+    worker.apply_test_config(bad_cfg);
     worker.step_frame(t0 + Duration::from_millis(500));
     assert!(
         worker
@@ -1830,4 +1845,127 @@ fn info_upload_errors_backoff_500ms_and_reconnect_after_five_failures() {
 
     worker.coordinator.cleanup();
     let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn high_frequency_panel_updates_are_throttled_and_drain_events_every_tick() {
+    let mut config = head_locked_config(HudInfoPosition::Above);
+    config.watch_gesture.enabled = false;
+    let tracking = pointer_tracking(
+        Mat34::from_translation(-0.2, 1.0, -0.3),
+        Mat34::from_translation(0.2, 1.0, -0.3),
+    );
+    let (mut worker, test_dir) =
+        make_test_worker("hf_throttle", config, MockBackend::new(tracking));
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+
+    // 初回転送（Main + Info）と drain_events 呼び出し
+    worker.step_frame(t0);
+    assert_eq!(worker.backend.upload_calls, 1);
+    assert_eq!(worker.backend.info_appearance_calls, 1);
+    assert_eq!(worker.backend.drain_events_calls, 1);
+
+    // 既定上限 30Hz（最小間隔 34ms）未満に連打してもアップロードされない
+    let mut next_spec = worker.spec.clone();
+    next_spec.title = "frame-1".to_string();
+    worker.apply_panel_update(1, next_spec.clone());
+    worker.step_frame(ms(16));
+    assert_eq!(worker.backend.upload_calls, 1);
+    assert_eq!(worker.backend.info_appearance_calls, 1);
+    assert_eq!(worker.backend.drain_events_calls, 2);
+
+    // 同一世代番号の再送は O(1) で無視される
+    let prev_content_gen = worker.panel_content_gen;
+    worker.apply_panel_update(1, next_spec.clone());
+    assert_eq!(worker.panel_content_gen, prev_content_gen);
+
+    // 34ms 経過前に別世代が届いても保留され、34ms 経過後に最新 1 回だけ転送される
+    next_spec.title = "frame-2".to_string();
+    worker.apply_panel_update(2, next_spec.clone());
+    worker.step_frame(ms(33));
+    assert_eq!(worker.backend.upload_calls, 1);
+    assert_eq!(worker.backend.info_appearance_calls, 1);
+    assert_eq!(worker.backend.drain_events_calls, 3);
+
+    worker.step_frame(ms(34));
+    assert_eq!(worker.backend.upload_calls, 2);
+    assert_eq!(worker.backend.info_appearance_calls, 2);
+    assert_eq!(worker.uploaded_panel_gen, worker.panel_content_gen);
+    assert_eq!(worker.uploaded_info_gen, worker.info_content_gen);
+    assert_eq!(worker.backend.drain_events_calls, 4);
+
+    // max_upload_hz = 10（最小間隔 100ms）へ変更して厳密に守られること
+    let mut slow_cfg = worker.config.clone();
+    slow_cfg.max_upload_hz = Some(10);
+    worker.apply_config_update(1, slow_cfg);
+    worker.step_frame(ms(50));
+    assert_eq!(worker.backend.upload_calls, 2);
+    worker.step_frame(ms(133));
+    assert_eq!(worker.backend.upload_calls, 2);
+    worker.step_frame(ms(134));
+    assert_eq!(worker.backend.upload_calls, 3);
+    assert_eq!(worker.backend.info_appearance_calls, 3);
+
+    worker.coordinator.cleanup();
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn update_panel_burst_never_blocks_and_renders_latest_preview() {
+    let dir_name = format!("toolkit_vr_burst_{}", std::process::id());
+    let test_dir = std::env::temp_dir().join(dir_name);
+    let _ = fs::remove_dir_all(&test_dir);
+
+    let identity = AppIdentity {
+        app_id: "burst-app".to_string(),
+        display_name: "Burst App".to_string(),
+        short_label: "Burst".to_string(),
+        accent_hex: "#006494".to_string(),
+    };
+    let base_spec = PanelSpec {
+        title: "init".to_string(),
+        subtitle: "sub".to_string(),
+        accent_hex: "#006494".to_string(),
+        badges: Vec::new(),
+        buttons: Vec::new(),
+        footer_note: None,
+        image: None,
+    };
+    let config = OverlayConfig {
+        peer_dir: Some(test_dir.to_string_lossy().to_string()),
+        ..OverlayConfig::default()
+    };
+
+    let backend = NullBackend::with_tracking(TrackingSnapshot::default());
+    let handle =
+        VrOverlayManager::start_with_backend(identity, base_spec.clone(), config, backend, |_| {})
+            .expect("start burst worker");
+
+    for i in 1..=200_u32 {
+        let mut spec = base_spec.clone();
+        spec.title = format!("burst-{i}");
+        handle
+            .update_panel(spec)
+            .expect("non-blocking update_panel");
+    }
+
+    let png = handle.render_preview_png().expect("preview after burst");
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn cargo_toml_uses_single_mpl2_license() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(cargo_toml.contains(r#"license = "MPL-2.0""#));
+    assert!(!cargo_toml.contains("GPL-3.0"));
+    assert!(root.join("LICENSE").is_file());
+    assert!(!root.join("LICENSE-MPL-2.0").exists());
+    assert!(!root.join("LICENSE-GPL-3.0").exists());
+    let license_text = fs::read_to_string(root.join("LICENSE")).expect("read LICENSE");
+    assert!(license_text.starts_with("Mozilla Public License Version 2.0"));
 }

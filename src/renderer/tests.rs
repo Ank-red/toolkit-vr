@@ -104,9 +104,34 @@ fn bundled_font_decodes_japanese_when_embedded() {
     if has_bundled_font() {
         let renderer = PanelRenderer::new();
         let font = renderer.active_font().expect("bundled font must decode");
-        let (metrics, bitmap) = font.rasterize('町', 24.0);
-        assert!(metrics.width > 0 && metrics.height > 0);
-        assert!(!bitmap.is_empty());
+        for ch in ['A', 'あ', 'ア', '町', '…'] {
+            let (metrics, bitmap) = font.rasterize(ch, 24.0);
+            assert!(
+                metrics.width > 0 && metrics.height > 0,
+                "グリフ '{ch}' の寸法が正であること"
+            );
+            assert!(
+                !bitmap.is_empty(),
+                "グリフ '{ch}' のビットマップが空でないこと"
+            );
+        }
+        // Variable フォント（fvar テーブル）かどうかも展開後バイト列で検査可能にする
+        #[cfg(toolkit_vr_has_bundled_font)]
+        {
+            const BUNDLED_BYTES: &[u8] = include_bytes!(env!("TOOLKIT_VR_BUNDLED_FONT_PATH"));
+            let decoded = wuff::decompress_woff2(BUNDLED_BYTES).expect("woff2 decompress");
+            let num_tables = u16::from_be_bytes([decoded[4], decoded[5]]) as usize;
+            let mut has_fvar = false;
+            for i in 0..num_tables {
+                let off = 12 + i * 16;
+                if &decoded[off..off + 4] == b"fvar" {
+                    has_fvar = true;
+                }
+            }
+            eprintln!(
+                "[font-check] bundled NotoSansJP-Medium.woff2: tables={num_tables}, is_variable={has_fvar}"
+            );
+        }
     }
 }
 

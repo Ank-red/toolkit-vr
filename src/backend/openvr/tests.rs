@@ -470,3 +470,122 @@ fn set_overlay_flag_is_best_effort_on_compat_runtime_errors() {
         ]
     );
 }
+
+#[test]
+fn vr_event_layout_and_new_fntable_slots_match_openvr_spec() {
+    let expected = if cfg!(windows) { 64 } else { 60 };
+    assert_eq!(std::mem::size_of::<VrEvent>(), expected);
+    assert_eq!(std::mem::size_of::<[u64; 6]>(), 48);
+
+    // GetDXGIOutputInfo / GetOutputDevice のスロット番号と相対位置
+    assert_eq!(SYSTEM_SLOTS_026.get_dxgi_output_info, 8);
+    assert_eq!(SYSTEM_SLOTS_026.get_output_device, 9);
+    assert_eq!(SYSTEM_SLOTS_022.get_dxgi_output_info, 7);
+    assert_eq!(SYSTEM_SLOTS_022.get_output_device, 8);
+    for slots in [SYSTEM_SLOTS_026, SYSTEM_SLOTS_022] {
+        assert_eq!(slots.get_dxgi_output_info + 1, slots.get_output_device);
+        assert_eq!(
+            slots.get_output_device + 3,
+            slots.get_device_to_absolute_tracking_pose
+        );
+    }
+
+    // PollNextOverlayEvent は SetOverlayInputMethod の 2 つ手前
+    assert_eq!(OVERLAY_SLOTS_028.poll_next_overlay_event, 48);
+    assert_eq!(OVERLAY_SLOTS_027.poll_next_overlay_event, 46);
+    for slots in [OVERLAY_SLOTS_028, OVERLAY_SLOTS_027] {
+        assert_eq!(
+            slots.poll_next_overlay_event + 2,
+            slots.set_overlay_input_method
+        );
+    }
+}
+
+#[test]
+fn optional_adapter_and_event_slots_degrade_gracefully_when_null() {
+    unsafe extern "system" fn stub_fn() -> i32 {
+        0
+    }
+
+    // IVRSystem_026 でアダプタ取得スロットが NULL でも接続継続すること
+    let mut sys_table: [*const c_void; 48] = [stub_fn as *const c_void; 48];
+    sys_table[SYSTEM_SLOTS_026.get_dxgi_output_info] = std::ptr::null();
+    sys_table[SYSTEM_SLOTS_026.get_output_device] = std::ptr::null();
+    let sys_resolver = |name: &str| -> Result<*const *const c_void, i32> {
+        if name == SYSTEM_SLOTS_026.version {
+            Ok(sys_table.as_ptr())
+        } else {
+            Err(-1)
+        }
+    };
+    let (sys_api, sys_ver) = resolve_system_api(&sys_resolver).expect("resolve system 026");
+    assert_eq!(sys_ver, "FnTable:IVRSystem_026");
+    assert!(sys_api.get_dxgi_output_info.is_none());
+    assert!(sys_api.get_output_device.is_none());
+
+    // IVROverlay_028 で PollNextOverlayEvent が NULL でも接続継続すること
+    let mut ov_table: [*const c_void; 64] = [stub_fn as *const c_void; 64];
+    ov_table[OVERLAY_SLOTS_028.poll_next_overlay_event] = std::ptr::null();
+    let ov_resolver = |name: &str| -> Result<*const *const c_void, i32> {
+        if name == OVERLAY_SLOTS_028.version {
+            Ok(ov_table.as_ptr())
+        } else {
+            Err(-1)
+        }
+    };
+    let (ov_api, ov_ver) = resolve_overlay_api(&ov_resolver).expect("resolve overlay 028");
+    assert_eq!(ov_ver, "FnTable:IVROverlay_028");
+    assert!(ov_api.poll_next_overlay_event.is_none());
+}
+
+#[test]
+fn drain_overlay_events_respects_per_tick_limit_and_handles_invalid_handle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static REMAINING: AtomicUsize = AtomicUsize::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn mock_poll(handle: u64, p_event: *mut VrEvent, size: u32) -> u8 {
+        assert_eq!(handle, 55);
+        assert!(!p_event.is_null());
+        assert_eq!(size as usize, std::mem::size_of::<VrEvent>());
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let prev = REMAINING.load(Ordering::SeqCst);
+        if prev > 0 {
+            REMAINING.store(prev - 1, Ordering::SeqCst);
+            // 非 0/1 バイトでも UB にならず true として扱われる
+            2
+        } else {
+            0
+        }
+    }
+
+    // 無効ハンドル・上限 0 は即リターン
+    CALLS.store(0, Ordering::SeqCst);
+    assert_eq!(
+        drain_overlay_events_with(mock_poll, INVALID_OVERLAY_HANDLE, 64),
+        0
+    );
+    assert_eq!(drain_overlay_events_with(mock_poll, 55, 0), 0);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+    // 3 件だけ溜まっている場合は 4 回目で終了し 3 を返す
+    REMAINING.store(3, Ordering::SeqCst);
+    CALLS.store(0, Ordering::SeqCst);
+    assert_eq!(drain_overlay_events_with(mock_poll, 55, 64), 3);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 4);
+    assert_eq!(REMAINING.load(Ordering::SeqCst), 0);
+
+    // 大量に溜まっている場合は上限件数で打ち切る
+    REMAINING.store(1000, Ordering::SeqCst);
+    CALLS.store(0, Ordering::SeqCst);
+    assert_eq!(
+        drain_overlay_events_with(mock_poll, 55, MAX_OVERLAY_EVENTS_PER_TICK),
+        MAX_OVERLAY_EVENTS_PER_TICK
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), MAX_OVERLAY_EVENTS_PER_TICK);
+    assert_eq!(
+        REMAINING.load(Ordering::SeqCst),
+        1000 - MAX_OVERLAY_EVENTS_PER_TICK
+    );
+}

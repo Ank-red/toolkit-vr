@@ -342,9 +342,8 @@ where
         self.last_effective_mount_preset = self.config.mount_preset;
         self.last_mount_rel_sent = None;
         self.overlay_props_dirty = true;
-        self.panel_dirty = true;
-        self.info_dirty = true;
-        self.cached_info_panel = None;
+        self.mark_panel_dirty();
+        self.mark_info_dirty();
         self.hud_active = true;
     }
 
@@ -363,7 +362,7 @@ where
         self.reset_hud_hand_state();
         self.last_mount_rel_sent = None;
         self.overlay_props_dirty = true;
-        self.panel_dirty = true;
+        self.mark_panel_dirty();
         self.hud_active = false;
     }
 
@@ -422,13 +421,17 @@ where
             .cached_info_panel
             .as_ref()
             .is_none_or(|(bits, _)| *bits != alpha_bits);
-        if alpha_changed {
-            let info = self.renderer.render_hud_info(&self.spec, alpha);
-            self.cached_info_panel = Some((alpha_bits, info));
-            self.info_dirty = true;
-        }
-        if self.info_dirty {
-            if self.can_attempt_upload(now) {
+        let info_out_of_sync = self.uploaded_info_gen != self.info_content_gen;
+        let info_needs_upload = self.info_dirty || info_out_of_sync || alpha_changed;
+        let info_interval_elapsed = self.last_info_upload.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= self.config.min_upload_interval()
+        });
+        if info_needs_upload {
+            if self.can_attempt_upload(now) && info_interval_elapsed {
+                if alpha_changed {
+                    let info = self.renderer.render_hud_info(&self.spec, alpha);
+                    self.cached_info_panel = Some((alpha_bits, info));
+                }
                 if let Some((_, info)) = self.cached_info_panel.as_ref() {
                     match self.backend.set_slot_appearance(
                         OverlaySlot::Info,
@@ -440,6 +443,8 @@ where
                     ) {
                         Ok(()) => {
                             self.info_dirty = false;
+                            self.uploaded_info_gen = self.info_content_gen;
+                            self.last_info_upload = Some(now);
                             self.record_upload_success();
                         }
                         Err(e) => {
@@ -449,7 +454,7 @@ where
                         }
                     }
                 }
-            } else if error.is_none() {
+            } else if !self.can_attempt_upload(now) && error.is_none() {
                 error = self.last_error.clone();
             }
         }

@@ -157,6 +157,14 @@ pub trait OverlayBackend: Send {
 
     /// 既知の外部オーバーレイキーを探索し、検出された表示名一覧を返す。
     fn detect_external_overlays(&mut self, extra_keys: &[String]) -> Vec<String>;
+
+    /// ランタイム内部のオーバーレイイベントキューを上限件数付きで排出し、処理件数を返す。
+    ///
+    /// 自前の光線判定で操作する構成でも、OpenVR 内部のイベントキュー溢れによる
+    /// 長時間稼働ハングを防ぐために毎ティック呼び出す。
+    fn drain_events(&mut self) -> usize {
+        0
+    }
 }
 
 /// OpenVR の HMD のデバイス番号（視界固定時に相対姿勢の基準として使う）。
@@ -180,6 +188,7 @@ pub struct NullBackend {
     info_visible: bool,
     info_appearance_count: u32,
     last_transform: Option<(u32, Mat34)>,
+    drain_events_calls: u32,
 }
 
 impl NullBackend {
@@ -201,6 +210,7 @@ impl NullBackend {
             info_visible: false,
             info_appearance_count: 0,
             last_transform: None,
+            drain_events_calls: 0,
         }
     }
 
@@ -271,6 +281,11 @@ impl NullBackend {
     /// ハプティクス発火回数を返す（テスト検証用）。
     pub const fn haptic_count(&self) -> u32 {
         self.last_haptic_count
+    }
+
+    /// `drain_events` が呼ばれた回数を返す（テスト検証用）。
+    pub const fn drain_events_calls(&self) -> u32 {
+        self.drain_events_calls
     }
 }
 
@@ -394,5 +409,10 @@ impl OverlayBackend for NullBackend {
 
     fn detect_external_overlays(&mut self, _extra_keys: &[String]) -> Vec<String> {
         self.external_conflicts.clone()
+    }
+
+    fn drain_events(&mut self) -> usize {
+        self.drain_events_calls = self.drain_events_calls.saturating_add(1);
+        0
     }
 }

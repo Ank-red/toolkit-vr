@@ -276,7 +276,7 @@ where
     })
 }
 
-fn resolve_system_api<F>(resolver: &F) -> Result<(SystemApi, &'static str), OverlayError>
+pub(super) fn resolve_system_api<F>(resolver: &F) -> Result<(SystemApi, &'static str), OverlayError>
 where
     F: Fn(&str) -> Result<*const *const c_void, i32>,
 {
@@ -286,6 +286,11 @@ where
             Ok(table) => {
                 // SAFETY: 要求バージョンと一致する検証済みスロット番号から関数ポインタを読む。
                 let api = unsafe {
+                    // アダプタヒント取得は補助機能のため、互換ランタイムで NULL でも接続継続する。
+                    let get_dxgi_output_info =
+                        load_fn_slot::<GetDxgiOutputInfoFn>(table, slots.get_dxgi_output_info).ok();
+                    let get_output_device =
+                        load_fn_slot::<GetOutputDeviceFn>(table, slots.get_output_device).ok();
                     let get_poses = load_fn_slot::<GetDeviceToAbsoluteTrackingPoseFn>(
                         table,
                         slots.get_device_to_absolute_tracking_pose,
@@ -304,6 +309,8 @@ where
                     let trigger_haptic =
                         load_fn_slot::<TriggerHapticPulseFn>(table, slots.trigger_haptic_pulse)?;
                     SystemApi {
+                        get_dxgi_output_info,
+                        get_output_device,
                         get_poses,
                         get_controller_index,
                         get_string_property,
@@ -359,6 +366,12 @@ where
                         )?;
                     let show = load_fn_slot::<ShowOverlayFn>(table, slots.show_overlay)?;
                     let hide = load_fn_slot::<HideOverlayFn>(table, slots.hide_overlay)?;
+                    // イベント排出は補助保護のため、互換ランタイムで NULL でも接続継続する。
+                    let poll_next_overlay_event = load_fn_slot::<PollNextOverlayEventFn>(
+                        table,
+                        slots.poll_next_overlay_event,
+                    )
+                    .ok();
                     let set_input_method = load_fn_slot::<SetOverlayInputMethodFn>(
                         table,
                         slots.set_overlay_input_method,
@@ -380,6 +393,7 @@ where
                         set_transform_relative,
                         show,
                         hide,
+                        poll_next_overlay_event,
                         set_input_method,
                         set_texture,
                         clear_texture,

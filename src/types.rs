@@ -614,6 +614,13 @@ fn default_evade_sort_order_boost() -> u32 {
     200
 }
 
+/// テクスチャ更新頻度の既定上限 [Hz]。
+pub const DEFAULT_MAX_UPLOAD_HZ: u32 = 30;
+/// テクスチャ更新頻度上限の最小許可値 [Hz]。
+const MIN_UPLOAD_HZ: u32 = 1;
+/// テクスチャ更新頻度上限の最大許可値 [Hz]。
+const MAX_UPLOAD_HZ: u32 = 60;
+
 /// オーバーレイ動作設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -663,6 +670,11 @@ pub struct OverlayConfig {
     /// 視界固定時の置き方と見た目の設定（`placement` が `HeadLocked` のときだけ使う）。
     #[serde(default)]
     pub head_locked: HeadLockedConfig,
+    /// パネル・情報欄テクスチャ更新頻度の上限 [Hz]（`1..=60`、未指定・0 指定時は既定 30Hz）。
+    ///
+    /// 高頻度な更新要求が届いても最小更新間隔未満は最新フレームのみ合流して転送する。
+    #[serde(default)]
+    pub max_upload_hz: Option<u32>,
 }
 
 impl Default for OverlayConfig {
@@ -686,6 +698,7 @@ impl Default for OverlayConfig {
             diagnostics_log_path: None,
             placement: PanelPlacement::Wrist,
             head_locked: HeadLockedConfig::default(),
+            max_upload_hz: None,
         }
     }
 }
@@ -699,6 +712,21 @@ impl OverlayConfig {
     /// パネル不透明度を安全な有限範囲（`0.1..=1.0`）へ補正して返す。
     pub(crate) fn sanitized_alpha(&self) -> f32 {
         sanitize_f32(self.alpha, Self::default().alpha, 0.1, 1.0)
+    }
+
+    /// テクスチャ更新頻度の上限 [Hz] を安全な範囲（`1..=60`、既定 30Hz）へ補正して返す。
+    pub(crate) fn sanitized_max_upload_hz(&self) -> u32 {
+        match self.max_upload_hz {
+            Some(hz) if hz > 0 => hz.clamp(MIN_UPLOAD_HZ, MAX_UPLOAD_HZ),
+            _ => DEFAULT_MAX_UPLOAD_HZ,
+        }
+    }
+
+    /// テクスチャ更新頻度上限に対応する最小更新間隔を返す。
+    pub(crate) fn min_upload_interval(&self) -> std::time::Duration {
+        let hz = self.sanitized_max_upload_hz();
+        let ms = (1000_u64).div_ceil(u64::from(hz));
+        std::time::Duration::from_millis(ms)
     }
 }
 

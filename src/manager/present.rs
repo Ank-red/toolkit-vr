@@ -30,7 +30,8 @@ where
 {
     /// セッション接続／切断境界でキャッシュとアップロード失敗状態を初期化する。
     pub(super) fn reset_session_caches(&mut self) {
-        self.panel_dirty = true;
+        self.mark_panel_dirty();
+        self.uploaded_panel_gen = 0;
         self.cursor_dirty = true;
         self.urgent_upload = true;
         self.overlay_props_dirty = true;
@@ -40,8 +41,9 @@ where
         self.last_mount_rel_sent = None;
         self.cursor_appearance_sent = None;
         self.info_overlay_ready = None;
-        self.info_dirty = true;
-        self.cached_info_panel = None;
+        self.mark_info_dirty();
+        self.uploaded_info_gen = 0;
+        self.last_info_upload = None;
         self.last_info_pose_sent = None;
         self.consecutive_upload_errors = 0;
         self.last_upload_error_at = None;
@@ -155,7 +157,7 @@ where
                 .coordinator
                 .set_active_peer(hand, peer_id, now_unix_ms());
             if res.is_ok() {
-                self.panel_dirty = true;
+                self.mark_panel_dirty();
                 (self.on_event)(OverlayEvent::ActivePeerChanged {
                     active_app_id: peer_id.to_string(),
                 });
@@ -166,7 +168,7 @@ where
         if target_id == TARGET_MODE_TOGGLE {
             let next_mode = self.config.coexistence_mode.toggled();
             self.config.coexistence_mode = next_mode;
-            self.panel_dirty = true;
+            self.mark_panel_dirty();
             (self.on_event)(OverlayEvent::CoexistenceModeChanged { mode: next_mode });
             return;
         }
@@ -178,7 +180,7 @@ where
             self.config.mount_preset = next_preset;
             self.last_effective_mount_preset = next_preset;
             self.last_auto_evaded = false;
-            self.panel_dirty = true;
+            self.mark_panel_dirty();
             (self.on_event)(OverlayEvent::MountPresetChanged {
                 preset: next_preset,
             });
@@ -257,7 +259,7 @@ where
 
         if hover_changed {
             self.last_hovered_id = touch_update.hovered_id.clone();
-            self.panel_dirty = true;
+            self.mark_panel_dirty();
             self.urgent_upload = true;
         }
         // カーソル専用オーバーレイがある場合、カーソルの移動ではパネル画像を送り直さない
@@ -276,19 +278,29 @@ where
             }
         }
 
-        if self.panel_dirty || self.cached_base_panel.is_none() {
+        let min_upload_interval = self.config.min_upload_interval();
+        let panel_interval_elapsed = self
+            .last_texture_upload
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= min_upload_interval);
+        let cursor_throttle_elapsed = self
+            .last_texture_upload
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= CURSOR_UPLOAD_INTERVAL);
+        let panel_out_of_sync = self.uploaded_panel_gen != self.panel_content_gen;
+        let can_refresh_panel =
+            self.urgent_upload || self.cached_base_panel.is_none() || panel_interval_elapsed;
+
+        if (self.panel_dirty || self.cached_base_panel.is_none()) && can_refresh_panel {
             let base = self.render_base_panel();
             self.last_targets = base.targets.clone();
             self.cached_base_panel = Some(base);
             self.panel_dirty = false;
             self.cursor_dirty = true;
-            self.urgent_upload = true;
         }
 
-        let throttle_elapsed = self
-            .last_texture_upload
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= CURSOR_UPLOAD_INTERVAL);
-        if self.cursor_dirty && (self.urgent_upload || throttle_elapsed) {
+        let should_upload = (self.urgent_upload && (self.cursor_dirty || panel_out_of_sync))
+            || (panel_out_of_sync && !self.panel_dirty && panel_interval_elapsed)
+            || (self.cursor_dirty && !panel_out_of_sync && cursor_throttle_elapsed);
+        if should_upload {
             if self.can_attempt_upload(now) {
                 if let Some(base) = self.cached_base_panel.as_ref() {
                     let composed_cursor = self.last_cursor_uv.filter(|_| cursor_in_panel);
@@ -308,6 +320,7 @@ where
                         Ok(()) => {
                             self.cursor_dirty = false;
                             self.urgent_upload = false;
+                            self.uploaded_panel_gen = self.panel_content_gen;
                             self.last_texture_upload = Some(now);
                             self.record_upload_success();
                         }
