@@ -1,5 +1,15 @@
 # 更新履歴
 
+## [2.2.0] - 2026-12-23
+
+### 🛠️ 変更・改善
+
+- ライセンスを MPL-2.0 のみに統一 ([`54f13c0`](https://github.com/Ank-red/toolkit-vr/commit/54f13c0))
+
+### 🐛 修正
+
+- 高頻度で画面を更新したときに表示が固まらないよう改善 ([`8fcda1a`](https://github.com/Ank-red/toolkit-vr/commit/8fcda1a))
+
 ## [2.1.1] - 2026-12-23
 
 ### 🐛 修正
