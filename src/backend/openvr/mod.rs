@@ -22,6 +22,7 @@ use abi::*;
 use connect::connect_openvr;
 #[cfg(test)]
 use connect::{resolve_overlay_api, resolve_system_api};
+pub use discovery::is_steamvr_running;
 #[cfg(target_os = "windows")]
 pub(super) use discovery::load_system_library;
 #[cfg(test)]
@@ -185,6 +186,8 @@ struct OpenVrSession {
     tip_cache: [TipCacheEntry; MAX_TRACKED_DEVICES],
     /// 全 3 オーバーレイスロット共有の GPU テクスチャプール
     gpu_textures: GpuTexturePool,
+    /// `IVRSystem::PollNextEvent` で終了要求イベントを検知したか
+    quit_requested: bool,
     // 重要: 最後に宣言することで `Drop::drop` による終了処理と `transport`（DLL 解放）が
     // 完了した後に排他フラグを解放する。
     _active_guard: SessionActiveGuard,
@@ -602,17 +605,35 @@ impl OverlayBackend for OpenVrBackend {
     }
 
     fn drain_events(&mut self) -> usize {
-        let Some(sess) = self.session.as_ref() else {
-            return 0;
-        };
-        let Some(poll_fn) = sess.overlay.poll_next_overlay_event else {
+        let Some(sess) = self.session.as_mut() else {
             return 0;
         };
         let mut total = 0_usize;
-        for handle in [sess.overlay_handle, sess.cursor_handle, sess.info_handle] {
-            total += drain_overlay_events_with(poll_fn, handle, MAX_OVERLAY_EVENTS_PER_TICK);
+        if let Some(poll_sys) = sess.system.poll_next_event {
+            let (sys_drained, quit) =
+                drain_system_events_with(poll_sys, MAX_OVERLAY_EVENTS_PER_TICK);
+            total += sys_drained;
+            if quit {
+                sess.quit_requested = true;
+            }
+        }
+        if let Some(poll_fn) = sess.overlay.poll_next_overlay_event {
+            for handle in [sess.overlay_handle, sess.cursor_handle, sess.info_handle] {
+                total += drain_overlay_events_with(poll_fn, handle, MAX_OVERLAY_EVENTS_PER_TICK);
+            }
         }
         total
+    }
+
+    fn is_runtime_available(&self) -> bool {
+        is_steamvr_running()
+    }
+
+    fn take_quit_requested(&mut self) -> bool {
+        let Some(sess) = self.session.as_mut() else {
+            return false;
+        };
+        std::mem::take(&mut sess.quit_requested)
     }
 }
 

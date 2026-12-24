@@ -51,6 +51,8 @@ const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(200);
 const UPLOAD_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// 連続テクスチャ転送失敗でセッションを再接続復旧するまでの回数上限。
 const MAX_CONSECUTIVE_UPLOAD_ERRORS: u32 = 5;
+/// `VREvent_Quit` 検知後、ランタイム終了確認を打ち切って再接続を許可するまでの上限時間。
+const QUIT_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct OverlayWorker<B, F> {
     identity: AppIdentity,
@@ -125,6 +127,8 @@ struct OverlayWorker<B, F> {
     hud_prev_pressed: HandedState<bool>,
     /// 視界固定時に最後にボタン群を指していた手
     hud_pointer_hand: Option<HandSide>,
+    /// `VREvent_Quit` 検知後のランタイム終了待機開始時刻（終了過渡期の再接続競合を防止）
+    wait_for_runtime_exit_since: Option<Instant>,
 }
 
 impl<B, F> OverlayWorker<B, F>
@@ -308,91 +312,67 @@ where
         self.config.placement == PanelPlacement::HeadLocked
     }
 
-    fn effective_mount_state(&self, interaction_locked: bool) -> (MountPreset, bool, u32) {
-        let has_conflicts = !self.external_conflicts.is_empty();
-        let desired_auto_evaded = self.config.auto_evade_external
-            && has_conflicts
-            && self.config.mount_preset == MountPreset::LeftInnerWrist;
-        // 操作ロック中（反対手でパネルを指している間）は、外部競合検知状態の変化による
-        // 自動退避／自動復帰の装着プリセットワープを抑止し直前の退避状態を維持する。
-        let auto_evaded = if interaction_locked
-            && self.config.auto_evade_external
-            && self.config.mount_preset == MountPreset::LeftInnerWrist
-        {
-            self.last_auto_evaded
-        } else {
-            desired_auto_evaded
-        };
-        let effective_preset = if auto_evaded {
-            MountPreset::LeftForearm
-        } else {
-            self.config.mount_preset
-        };
-        let effective_sort_order = if has_conflicts {
-            self.config
-                .sort_order
-                .saturating_add(self.config.evade_sort_order_boost)
-        } else {
-            self.config.sort_order
-        };
-        (effective_preset, auto_evaded, effective_sort_order)
-    }
-
-    fn write_shared_diagnostics(&self, value: Option<OverlayDiagnostics>) {
-        if let Ok(mut guard) = self.shared_diagnostics.write() {
-            *guard = value;
-        }
-    }
-
-    #[cfg(test)]
-    fn latest_diagnostics(&self) -> Option<OverlayDiagnostics> {
-        match self.shared_diagnostics.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
-
     fn step_frame(&mut self, now: Instant) {
-        // 1. SteamVR 未接続時は一定間隔で自動再接続を試行
+        // 1. SteamVR 未接続時は受動監視と一定間隔で自動再接続を試行
         if !self.backend.is_connected() {
-            let should_retry = self
-                .last_reconnect_attempt
-                .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_INTERVAL);
-            if should_retry {
-                self.last_reconnect_attempt = Some(now);
-                match self
-                    .backend
-                    .try_connect(self.config.openvr_dll_path.as_deref())
-                {
-                    Ok(()) => {
-                        let key = format!("toolkit-vr.{}", self.identity.app_id);
-                        match self
-                            .backend
-                            .ensure_overlay(&key, &self.identity.display_name)
-                        {
-                            Ok(()) => {
-                                self.last_error = None;
-                                self.reset_session_caches();
-                                // カーソル専用オーバーレイを作れない場合はパネル画像へ合成して表示する
-                                let cursor_key = format!("{key}.cursor");
-                                let cursor_name = format!("{} cursor", self.identity.display_name);
-                                self.cursor_overlay_ready = self
-                                    .backend
-                                    .ensure_slot_overlay(
-                                        OverlaySlot::Cursor,
-                                        &cursor_key,
-                                        &cursor_name,
-                                    )
-                                    .unwrap_or(false);
-                            }
-                            Err(e) => {
-                                self.last_error = Some(e.to_string());
-                                self.backend.disconnect();
+            let runtime_available = if self.config.passive_connect {
+                self.backend.is_runtime_available()
+            } else {
+                true
+            };
+
+            if !runtime_available {
+                // プロセス停止が確認できたため終了待機ガードを解除し、次回の起動時に即接続できるようにする
+                self.wait_for_runtime_exit_since = None;
+                self.last_error = Some(
+                    "SteamVR が起動すると自動で接続します（強制起動は行いません）".to_string(),
+                );
+            } else if let Some(wait_since) = self.wait_for_runtime_exit_since
+                && now.saturating_duration_since(wait_since) < QUIT_EXIT_WAIT_TIMEOUT
+            {
+                self.last_error = Some("SteamVR の終了完了を待機中です".to_string());
+            } else {
+                self.wait_for_runtime_exit_since = None;
+                let should_retry = self
+                    .last_reconnect_attempt
+                    .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_INTERVAL);
+                if should_retry {
+                    self.last_reconnect_attempt = Some(now);
+                    match self
+                        .backend
+                        .try_connect(self.config.openvr_dll_path.as_deref())
+                    {
+                        Ok(()) => {
+                            let key = format!("toolkit-vr.{}", self.identity.app_id);
+                            match self
+                                .backend
+                                .ensure_overlay(&key, &self.identity.display_name)
+                            {
+                                Ok(()) => {
+                                    self.last_error = None;
+                                    self.reset_session_caches();
+                                    // カーソル専用オーバーレイを作れない場合はパネル画像へ合成して表示する
+                                    let cursor_key = format!("{key}.cursor");
+                                    let cursor_name =
+                                        format!("{} cursor", self.identity.display_name);
+                                    self.cursor_overlay_ready = self
+                                        .backend
+                                        .ensure_slot_overlay(
+                                            OverlaySlot::Cursor,
+                                            &cursor_key,
+                                            &cursor_name,
+                                        )
+                                        .unwrap_or(false);
+                                }
+                                Err(e) => {
+                                    self.last_error = Some(e.to_string());
+                                    self.backend.disconnect();
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        self.last_error = Some(e.to_string());
+                        Err(e) => {
+                            self.last_error = Some(e.to_string());
+                        }
                     }
                 }
             }
@@ -455,8 +435,26 @@ where
                 return;
             }
         };
-        // OpenVR 内部イベントキュー溢れによる長時間稼働ハングを防止する（上限件数ガード付き）
+        // OpenVR 内部イベントキュー溢れによる長時間稼働ハングを防止し、終了要求を即時検知する
         let _ = self.backend.drain_events();
+        if self.backend.take_quit_requested() {
+            self.wait_for_runtime_exit_since = Some(now);
+            self.disconnect_for_recovery(
+                now,
+                "SteamVR の終了要求を受信したため安全に切断しました".to_string(),
+            );
+            self.finish_disconnected_frame(now);
+            return;
+        }
+        if self.config.passive_connect && !self.backend.is_runtime_available() {
+            self.wait_for_runtime_exit_since = None;
+            self.disconnect_for_recovery(
+                now,
+                "SteamVR が終了したため待機状態へ戻りました".to_string(),
+            );
+            self.finish_disconnected_frame(now);
+            return;
+        }
 
         // 3. 定期的な外部オーバーレイ（OVR Toolkit / XSOverlay / VRCX 等）干渉プローブ
         let should_probe = self
@@ -749,42 +747,6 @@ where
 
         self.last_error = frame_error;
         self.sync_status_snapshot(visible_now, final_effective_preset, final_auto_evaded);
-    }
-
-    fn sync_status_snapshot(
-        &mut self,
-        visible: bool,
-        effective_mount_preset: MountPreset,
-        auto_evaded: bool,
-    ) {
-        let next = OverlayRuntimeStatus {
-            running: true,
-            steamvr_connected: self.backend.is_connected(),
-            backend_name: self.backend.backend_name(),
-            visible,
-            is_active_peer: self.last_peer_snapshot.is_active,
-            active_peer_id: self.last_peer_snapshot.active_app_id.clone(),
-            peers: self.last_peer_snapshot.peers.clone(),
-            external_conflicts: self.external_conflicts.clone(),
-            hovered_button_id: self.last_hovered_id.clone(),
-            mount_preset: self.config.mount_preset,
-            effective_mount_preset,
-            auto_evaded,
-            coexistence_mode: self.config.coexistence_mode,
-            last_error: self.last_error.clone(),
-            diagnostics_summary: self.cached_diagnostics_summary.clone(),
-        };
-        if next != self.last_status {
-            self.publish_status(next);
-        }
-    }
-
-    fn publish_status(&mut self, next: OverlayRuntimeStatus) {
-        if let Ok(mut guard) = self.shared_status.write() {
-            *guard = next.clone();
-        }
-        self.last_status = next.clone();
-        (self.on_event)(OverlayEvent::StatusChanged(next));
     }
 }
 

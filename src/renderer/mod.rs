@@ -10,6 +10,7 @@ mod hud;
 mod image_layout;
 
 pub use hud::{HUD_MAX_BADGES, HUD_MAX_BUTTONS, HUD_WIDTH, hud_buttons_height, hud_info_height};
+pub use image_layout::recommended_minimap_size;
 
 use std::path::Path;
 use std::sync::OnceLock;

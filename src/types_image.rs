@@ -9,6 +9,9 @@ use crate::error::OverlayError;
 /// パネル内ラスタ画像の各辺最大寸法 [px]。
 pub const MAX_PANEL_IMAGE_DIM: u32 = 1024;
 
+/// Raw RGBA フレームの先頭寸法ヘッダ長（`width: u32 LE`, `height: u32 LE`）。
+pub const MINIMAP_RAW_HEADER_BYTES: usize = 8;
+
 /// PNG デコーダの最大読み込みバイト上限（展開前バッファ保護）。
 const MAX_PNG_DECODE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -30,6 +33,36 @@ pub struct PanelImage {
 impl PanelImage {
     /// 各辺の最大許可寸法 [px]。
     pub const MAX_DIMENSION: u32 = MAX_PANEL_IMAGE_DIM;
+
+    /// 先頭 8 バイト Little-Endian ヘッダ（`[width: u32, height: u32]`）+ RGBA8888 を検証・構築する。
+    pub fn from_raw_le_frame(bytes: &[u8], caption: Option<String>) -> Result<Self, OverlayError> {
+        if bytes.len() < MINIMAP_RAW_HEADER_BYTES {
+            return Err(OverlayError::Render(format!(
+                "Raw RGBA フレームが短すぎます (actual={}, min={MINIMAP_RAW_HEADER_BYTES})",
+                bytes.len()
+            )));
+        }
+
+        let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        validate_dimensions(width, height)?;
+
+        let expected_len = expected_rgba_len(width, height)?;
+        let payload = &bytes[MINIMAP_RAW_HEADER_BYTES..];
+        if payload.len() != expected_len {
+            return Err(OverlayError::Render(format!(
+                "Raw RGBA バイト長が寸法と一致しません (actual={}, expected={expected_len})",
+                payload.len()
+            )));
+        }
+
+        Ok(Self {
+            width,
+            height,
+            rgba: payload.to_vec(),
+            caption,
+        })
+    }
 
     /// PNG バイト列を検証・デコードし、RGBA8888 の [`PanelImage`] を生成する。
     ///

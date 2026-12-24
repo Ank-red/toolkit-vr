@@ -102,10 +102,13 @@ impl VrOverlayHandle {
     }
 
     /// オーバーレイを停止し、バックグラウンドスレッドの終了を待機する。
+    ///
+    /// イベントコールバック等のワーカースレッド自身から呼ばれた場合は自己 `join()` を回避する。
     pub fn stop(&self) {
         self.mailbox.request_stop();
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
+            && std::thread::current().id() != handle.thread().id()
         {
             let _ = handle.join();
         }
@@ -139,6 +142,20 @@ impl VrOverlayManager {
             OpenVrBackend::new(),
             on_event,
         )
+    }
+
+    /// SteamVR プロセス稼働中のみ受動接続するオーバーレイワーカースレッドを起動する。
+    pub fn start_passive<F>(
+        identity: AppIdentity,
+        initial_panel: PanelSpec,
+        mut config: OverlayConfig,
+        on_event: F,
+    ) -> Result<VrOverlayHandle, OverlayError>
+    where
+        F: Fn(OverlayEvent) + Send + 'static,
+    {
+        config.passive_connect = true;
+        Self::start(identity, initial_panel, config, on_event)
     }
 
     /// 任意のバックエンド（テスト用 `NullBackend` 等）を注入して起動する。
@@ -252,6 +269,7 @@ impl VrOverlayManager {
                     hud_triggers: HandedState::new(TriggerState::new(), TriggerState::new()),
                     hud_prev_pressed: HandedState::new(false, false),
                     hud_pointer_hand: None,
+                    wait_for_runtime_exit_since: None,
                 };
                 worker.run(&worker_mailbox);
             })
@@ -270,9 +288,21 @@ impl VrOverlayManager {
         spec: &PanelSpec,
         config: &OverlayConfig,
     ) -> Result<Vec<u8>, OverlayError> {
-        let renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
+        static DEFAULT_PREVIEW_RENDERER: std::sync::OnceLock<PanelRenderer> =
+            std::sync::OnceLock::new();
+        let custom_renderer;
+        let renderer = if config
+            .font_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            custom_renderer = PanelRenderer::with_font_path(config.font_path.as_deref());
+            &custom_renderer
+        } else {
+            DEFAULT_PREVIEW_RENDERER.get_or_init(PanelRenderer::new)
+        };
         if config.placement == PanelPlacement::HeadLocked {
-            let rendered = render_head_locked_preview(&renderer, spec, config, None);
+            let rendered = render_head_locked_preview(renderer, spec, config, None);
             return renderer.encode_png(&rendered);
         }
         let ctx = RenderContext {

@@ -6,6 +6,7 @@ pub mod openvr;
 
 pub use openvr::{
     VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION, VR_OVERLAY_FLAG_SORT_WITH_NON_SCENE_OVERLAYS,
+    is_steamvr_running,
 };
 
 use crate::error::OverlayError;
@@ -164,6 +165,16 @@ pub trait OverlayBackend: Send {
     /// 長時間稼働ハングを防ぐために毎ティック呼び出す。
     fn drain_events(&mut self) -> usize {
         0
+    }
+
+    /// 受動接続モードで接続を試行できるほど VR ランタイムが起動中かどうかを返す。
+    fn is_runtime_available(&self) -> bool {
+        true
+    }
+
+    /// 直近の `drain_events` でランタイム終了要求（`VREvent_Quit` 等）を検知したかを取得・リセットする。
+    fn take_quit_requested(&mut self) -> bool {
+        false
     }
 }
 

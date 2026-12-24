@@ -20,7 +20,8 @@ use crate::renderer::{
     TARGET_MOUNT_CYCLE, TARGET_PEER_PREFIX,
 };
 use crate::types::{
-    HandSide, MountPreset, OverlayDiagnostics, OverlayEvent, PeerInfo, PoseDiagnostics, TouchConfig,
+    HandSide, MountPreset, OverlayDiagnostics, OverlayEvent, OverlayRuntimeStatus, PeerInfo,
+    PoseDiagnostics, TouchConfig,
 };
 
 impl<B, F> OverlayWorker<B, F>
@@ -481,6 +482,89 @@ where
             }
         }
         None
+    }
+
+    pub(super) fn effective_mount_state(
+        &self,
+        interaction_locked: bool,
+    ) -> (MountPreset, bool, u32) {
+        let has_conflicts = !self.external_conflicts.is_empty();
+        let desired_auto_evaded = self.config.auto_evade_external
+            && has_conflicts
+            && self.config.mount_preset == MountPreset::LeftInnerWrist;
+        // 操作ロック中（反対手でパネルを指している間）は、外部競合検知状態の変化による
+        // 自動退避／自動復帰の装着プリセットワープを抑止し直前の退避状態を維持する。
+        let auto_evaded = if interaction_locked
+            && self.config.auto_evade_external
+            && self.config.mount_preset == MountPreset::LeftInnerWrist
+        {
+            self.last_auto_evaded
+        } else {
+            desired_auto_evaded
+        };
+        let effective_preset = if auto_evaded {
+            MountPreset::LeftForearm
+        } else {
+            self.config.mount_preset
+        };
+        let effective_sort_order = if has_conflicts {
+            self.config
+                .sort_order
+                .saturating_add(self.config.evade_sort_order_boost)
+        } else {
+            self.config.sort_order
+        };
+        (effective_preset, auto_evaded, effective_sort_order)
+    }
+
+    pub(super) fn write_shared_diagnostics(&self, value: Option<OverlayDiagnostics>) {
+        if let Ok(mut guard) = self.shared_diagnostics.write() {
+            *guard = value;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest_diagnostics(&self) -> Option<OverlayDiagnostics> {
+        match self.shared_diagnostics.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub(super) fn sync_status_snapshot(
+        &mut self,
+        visible: bool,
+        effective_mount_preset: MountPreset,
+        auto_evaded: bool,
+    ) {
+        let next = OverlayRuntimeStatus {
+            running: true,
+            steamvr_connected: self.backend.is_connected(),
+            backend_name: self.backend.backend_name(),
+            visible,
+            is_active_peer: self.last_peer_snapshot.is_active,
+            active_peer_id: self.last_peer_snapshot.active_app_id.clone(),
+            peers: self.last_peer_snapshot.peers.clone(),
+            external_conflicts: self.external_conflicts.clone(),
+            hovered_button_id: self.last_hovered_id.clone(),
+            mount_preset: self.config.mount_preset,
+            effective_mount_preset,
+            auto_evaded,
+            coexistence_mode: self.config.coexistence_mode,
+            last_error: self.last_error.clone(),
+            diagnostics_summary: self.cached_diagnostics_summary.clone(),
+        };
+        if next != self.last_status {
+            self.publish_status(next);
+        }
+    }
+
+    pub(super) fn publish_status(&mut self, next: OverlayRuntimeStatus) {
+        if let Ok(mut guard) = self.shared_status.write() {
+            *guard = next.clone();
+        }
+        self.last_status = next.clone();
+        (self.on_event)(OverlayEvent::StatusChanged(next));
     }
 }
 
