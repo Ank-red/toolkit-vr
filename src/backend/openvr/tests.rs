@@ -507,10 +507,11 @@ fn optional_adapter_and_event_slots_degrade_gracefully_when_null() {
         0
     }
 
-    // IVRSystem_026 でアダプタ取得スロットが NULL でも接続継続すること
+    // IVRSystem_026 でアダプタ取得・PollNextEvent スロットが NULL でも接続継続すること
     let mut sys_table: [*const c_void; 48] = [stub_fn as *const c_void; 48];
     sys_table[SYSTEM_SLOTS_026.get_dxgi_output_info] = std::ptr::null();
     sys_table[SYSTEM_SLOTS_026.get_output_device] = std::ptr::null();
+    sys_table[SYSTEM_SLOTS_026.poll_next_event] = std::ptr::null();
     let sys_resolver = |name: &str| -> Result<*const *const c_void, i32> {
         if name == SYSTEM_SLOTS_026.version {
             Ok(sys_table.as_ptr())
@@ -522,6 +523,9 @@ fn optional_adapter_and_event_slots_degrade_gracefully_when_null() {
     assert_eq!(sys_ver, "FnTable:IVRSystem_026");
     assert!(sys_api.get_dxgi_output_info.is_none());
     assert!(sys_api.get_output_device.is_none());
+    assert!(sys_api.poll_next_event.is_none());
+    assert_eq!(SYSTEM_SLOTS_026.poll_next_event, 30);
+    assert_eq!(SYSTEM_SLOTS_022.poll_next_event, 29);
 
     // IVROverlay_028 で PollNextOverlayEvent が NULL でも接続継続すること
     let mut ov_table: [*const c_void; 64] = [stub_fn as *const c_void; 64];

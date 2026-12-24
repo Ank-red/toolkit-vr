@@ -606,133 +606,13 @@ impl HeadLockedConfig {
     }
 }
 
-fn default_auto_evade_external() -> bool {
-    true
-}
-
-fn default_evade_sort_order_boost() -> u32 {
-    200
-}
-
-/// テクスチャ更新頻度の既定上限 [Hz]。
-pub const DEFAULT_MAX_UPLOAD_HZ: u32 = 30;
-/// テクスチャ更新頻度上限の最小許可値 [Hz]。
-const MIN_UPLOAD_HZ: u32 = 1;
-/// テクスチャ更新頻度上限の最大許可値 [Hz]。
-const MAX_UPLOAD_HZ: u32 = 60;
-
-/// オーバーレイ動作設定。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct OverlayConfig {
-    /// パネル横幅 [m]（高さはアスペクト比 512:640 から自動算出）。
-    pub width_m: f32,
-    /// パネル不透明度 (0.1..=1.0)。
-    pub alpha: f32,
-    /// OpenVR オーバーレイの描画優先度。
-    pub sort_order: u32,
-    /// 装着プリセット。
-    pub mount_preset: MountPreset,
-    /// 複数対応アプリの共存モード。
-    pub coexistence_mode: CoexistenceMode,
-    /// 装着位置・角度の微調整。
-    pub custom_offset: CustomOffset,
-    /// 腕時計チラ見ジェスチャー設定。
-    pub watch_gesture: WatchGestureConfig,
-    /// 指してトリガーで押す操作の判定設定。
-    pub touch: TouchConfig,
-    /// 任意のフォントファイルパス（`.woff2` / `.woff` / `.ttf` / `.otf` / `.ttc`）。
-    /// 未指定時は同梱 Noto Sans JP WOFF2 または OS フォントを使用する。
-    #[serde(default)]
-    pub font_path: Option<String>,
-    /// 任意の `openvr_api.dll` 明示パス（未指定時は自動検出）。
-    pub openvr_dll_path: Option<String>,
-    /// ピア調停ファイルの保存先オーバーライド（テスト・特殊環境用）。
-    pub peer_dir: Option<String>,
-    /// 追加で干渉検知したい外部 OpenVR オーバーレイキー一覧。
-    pub extra_external_keys: Vec<String>,
-    /// 外部オーバーレイ（OVR Toolkit / XSOverlay 等）との手首競合検知時に
-    /// `LeftInnerWrist` から `LeftForearm` へ自動退避するかどうか（既定 `true`）。
-    #[serde(default = "default_auto_evade_external")]
-    pub auto_evade_external: bool,
-    /// 外部競合・自動退避時に `sort_order` へ加算する描画優先度ブースト値（既定 `200`）。
-    #[serde(default = "default_evade_sort_order_boost")]
-    pub evade_sort_order_boost: u32,
-    /// 実機デバッグ診断モードを有効化するかどうか（既定 `false`）。
-    #[serde(default)]
-    pub diagnostics_enabled: bool,
-    /// 実機デバッグ診断ログの出力先ファイルパス（任意。`.jsonl` 末尾で JSON Lines 出力）。
-    #[serde(default)]
-    pub diagnostics_log_path: Option<String>,
-    /// パネルを置く場所（既定は手首）。
-    #[serde(default)]
-    pub placement: PanelPlacement,
-    /// 視界固定時の置き方と見た目の設定（`placement` が `HeadLocked` のときだけ使う）。
-    #[serde(default)]
-    pub head_locked: HeadLockedConfig,
-    /// パネル・情報欄テクスチャ更新頻度の上限 [Hz]（`1..=60`、未指定・0 指定時は既定 30Hz）。
-    ///
-    /// 高頻度な更新要求が届いても最小更新間隔未満は最新フレームのみ合流して転送する。
-    #[serde(default)]
-    pub max_upload_hz: Option<u32>,
-}
-
-impl Default for OverlayConfig {
-    fn default() -> Self {
-        Self {
-            width_m: 0.145,
-            alpha: 0.94,
-            sort_order: 50,
-            mount_preset: MountPreset::LeftInnerWrist,
-            coexistence_mode: CoexistenceMode::ExclusiveTab,
-            custom_offset: CustomOffset::default(),
-            watch_gesture: WatchGestureConfig::default(),
-            touch: TouchConfig::default(),
-            font_path: None,
-            openvr_dll_path: None,
-            peer_dir: None,
-            extra_external_keys: Vec::new(),
-            auto_evade_external: default_auto_evade_external(),
-            evade_sort_order_boost: default_evade_sort_order_boost(),
-            diagnostics_enabled: false,
-            diagnostics_log_path: None,
-            placement: PanelPlacement::Wrist,
-            head_locked: HeadLockedConfig::default(),
-            max_upload_hz: None,
-        }
-    }
-}
-
-impl OverlayConfig {
-    /// パネル横幅 [m] を安全な有限範囲（`0.03..=1.0`）へ補正して返す。
-    pub(crate) fn sanitized_width_m(&self) -> f32 {
-        sanitize_f32(self.width_m, Self::default().width_m, 0.03, 1.0)
-    }
-
-    /// パネル不透明度を安全な有限範囲（`0.1..=1.0`）へ補正して返す。
-    pub(crate) fn sanitized_alpha(&self) -> f32 {
-        sanitize_f32(self.alpha, Self::default().alpha, 0.1, 1.0)
-    }
-
-    /// テクスチャ更新頻度の上限 [Hz] を安全な範囲（`1..=60`、既定 30Hz）へ補正して返す。
-    pub(crate) fn sanitized_max_upload_hz(&self) -> u32 {
-        match self.max_upload_hz {
-            Some(hz) if hz > 0 => hz.clamp(MIN_UPLOAD_HZ, MAX_UPLOAD_HZ),
-            _ => DEFAULT_MAX_UPLOAD_HZ,
-        }
-    }
-
-    /// テクスチャ更新頻度上限に対応する最小更新間隔を返す。
-    pub(crate) fn min_upload_interval(&self) -> std::time::Duration {
-        let hz = self.sanitized_max_upload_hz();
-        let ms = (1000_u64).div_ceil(u64::from(hz));
-        std::time::Duration::from_millis(ms)
-    }
-}
+#[path = "types_config.rs"]
+mod config;
+pub use config::{DEFAULT_MAX_UPLOAD_HZ, OverlayConfig, OverlayUiConfig};
 
 #[path = "types_image.rs"]
 mod image;
-pub use image::{MAX_PANEL_IMAGE_DIM, PanelImage};
+pub use image::{MAX_PANEL_IMAGE_DIM, MINIMAP_RAW_HEADER_BYTES, PanelImage};
 
 #[path = "types_runtime.rs"]
 mod runtime;

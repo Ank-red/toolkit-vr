@@ -225,6 +225,52 @@ pub struct OverlayRuntimeStatus {
     pub diagnostics_summary: Option<String>,
 }
 
+impl OverlayRuntimeStatus {
+    /// オーバーレイ停止中状態のステータスを生成する。
+    pub fn stopped(config: &super::OverlayConfig) -> Self {
+        Self {
+            running: false,
+            steamvr_connected: false,
+            backend_name: "OpenVR (停止中)".to_string(),
+            visible: false,
+            is_active_peer: false,
+            active_peer_id: None,
+            peers: Vec::new(),
+            external_conflicts: Vec::new(),
+            hovered_button_id: None,
+            mount_preset: config.mount_preset,
+            effective_mount_preset: config.mount_preset,
+            auto_evaded: false,
+            coexistence_mode: config.coexistence_mode,
+            last_error: None,
+            diagnostics_summary: None,
+        }
+    }
+
+    /// SteamVR 起動待ち（受動待機）状態のステータスを生成する。
+    pub fn waiting(config: &super::OverlayConfig) -> Self {
+        Self {
+            running: true,
+            steamvr_connected: false,
+            backend_name: "OpenVR (SteamVR 起動待ち)".to_string(),
+            visible: false,
+            is_active_peer: false,
+            active_peer_id: None,
+            peers: Vec::new(),
+            external_conflicts: Vec::new(),
+            hovered_button_id: None,
+            mount_preset: config.mount_preset,
+            effective_mount_preset: config.mount_preset,
+            auto_evaded: false,
+            coexistence_mode: config.coexistence_mode,
+            last_error: Some(
+                "SteamVR が起動すると自動で接続します（強制起動は行いません）".to_string(),
+            ),
+            diagnostics_summary: None,
+        }
+    }
+}
+
 /// ホストアプリへ通知されるオーバーレイイベント。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]

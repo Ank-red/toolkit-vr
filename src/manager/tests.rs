@@ -458,6 +458,7 @@ fn make_test_worker(
         hud_triggers: HandedState::new(TriggerState::new(), TriggerState::new()),
         hud_prev_pressed: HandedState::new(false, false),
         hud_pointer_hand: None,
+        wait_for_runtime_exit_since: None,
     };
     let base = worker.render_base_panel();
     worker.last_targets = base.targets.clone();

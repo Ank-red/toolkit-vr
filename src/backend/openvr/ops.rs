@@ -207,6 +207,40 @@ pub(super) fn read_trigger_value(sess: &OpenVrSession, device_index: u32) -> f32
 /// 1 ティック・1 オーバーレイハンドルあたりのイベント排出上限件数。
 pub(super) const MAX_OVERLAY_EVENTS_PER_TICK: usize = 64;
 
+/// イベント種別が SteamVR 終了要求に該当するか判定する。
+pub(super) const fn is_quit_vr_event(event_type: u32) -> bool {
+    matches!(
+        event_type,
+        VR_EVENT_QUIT | VR_EVENT_PROCESS_QUIT | VR_EVENT_DRIVER_REQUESTED_QUIT
+    )
+}
+
+/// `IVRSystem::PollNextEvent` を上限件数付きで排出し、`(処理件数, 終了要求検知)` を返す。
+pub(super) fn drain_system_events_with(
+    poll_fn: PollNextEventFn,
+    max_events: usize,
+) -> (usize, bool) {
+    if max_events == 0 {
+        return (0, false);
+    }
+    let event_size = u32::try_from(std::mem::size_of::<VrEvent>()).unwrap_or(u32::MAX);
+    let mut event = VrEvent::default();
+    let mut drained = 0_usize;
+    let mut quit_requested = false;
+    for _ in 0..max_events {
+        // SAFETY: 有効な `VrEvent` バッファと構造体サイズを渡す。
+        let has_event = unsafe { poll_fn(&mut event, event_size) };
+        if has_event == 0 {
+            break;
+        }
+        if is_quit_vr_event(event.event_type) {
+            quit_requested = true;
+        }
+        drained += 1;
+    }
+    (drained, quit_requested)
+}
+
 /// `PollNextOverlayEvent` を上限件数付きで呼び出し、内部イベントキューを排出する。
 pub(super) fn drain_overlay_events_with(
     poll_fn: PollNextOverlayEventFn,

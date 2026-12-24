@@ -1,6 +1,6 @@
 [package]
 name = "toolkit-vr"
-version = "2.2.0"
+version = "2.2.1-pre.1"
 edition = "2024"
 rust-version = "1.90"
 authors = ["ANKRED"]
@@ -20,12 +20,16 @@ include = [
 [features]
 default = ["bundled-font"]
 bundled-font = []
+osc-relay = ["dep:rosc", "dep:tokio", "dep:getrandom"]
 
 [dependencies]
 fontdue = "0.9"
+getrandom = { version = "0.2", optional = true }
 libloading = "0.8"
 png = "0.17"
+rosc = { version = "0.11", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["net", "sync", "time", "rt", "macros"], optional = true }
 wuff = "0.2"

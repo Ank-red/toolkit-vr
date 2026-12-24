@@ -157,7 +157,14 @@ pub(super) type ClientCoreGetGenericInterfaceFn = unsafe extern "system" fn(
     pe_error: *mut i32,
 ) -> *mut c_void;
 
-/// OpenVR `VREvent_t` C-ABI 構造体（オーバーレイイベント排出用）。
+/// `EVREventType::VREvent_Quit`（SteamVR からの終了要求）。
+pub(super) const VR_EVENT_QUIT: u32 = 700;
+/// `EVREventType::VREvent_ProcessQuit`。
+pub(super) const VR_EVENT_PROCESS_QUIT: u32 = 701;
+/// `EVREventType::VREvent_DriverRequestedQuit`。
+pub(super) const VR_EVENT_DRIVER_REQUESTED_QUIT: u32 = 704;
+
+/// OpenVR `VREvent_t` C-ABI 構造体（オーバーレイ／システムイベント排出用）。
 ///
 /// Linux / macOS の OpenVR SDK は 4 バイト境界で詰めて定義しているため合わせる。
 /// `VREvent_Data_t`（`VREvent_Reserved_t` = `uint64_t[6]` = 48 バイト）により、
@@ -167,7 +174,7 @@ pub(super) type ClientCoreGetGenericInterfaceFn = unsafe extern "system" fn(
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct VrEvent {
     /// イベント種別（`EVREventType`）。
-    pub(super) _event_type: u32,
+    pub(super) event_type: u32,
     /// 関連デバイス番号（`TrackedDeviceIndex_t`）。
     pub(super) _tracked_device_index: u32,
     /// イベント発生からの経過秒数。
@@ -208,6 +215,9 @@ pub(super) type TriggerHapticPulseFn = unsafe extern "system" fn(
     un_axis_id: u32,
     us_duration_micro_sec: u16,
 );
+/// `IVRSystem::PollNextEvent` 関数ポインタ型。
+pub(super) type PollNextEventFn =
+    unsafe extern "system" fn(p_event: *mut VrEvent, uncb_vr_event: u32) -> u8;
 /// `IVRSystem::GetStringTrackedDeviceProperty` 関数ポインタ型。
 pub(super) type GetStringTrackedDevicePropertyFn = unsafe extern "system" fn(
     un_device_index: u32,
@@ -318,6 +328,8 @@ pub(super) struct SystemSlots {
     pub(super) get_tracked_device_index_for_controller_role: usize,
     /// `GetStringTrackedDeviceProperty` のスロット番号。
     pub(super) get_string_tracked_device_property: usize,
+    /// `PollNextEvent` のスロット番号。
+    pub(super) poll_next_event: usize,
     /// `GetControllerState` のスロット番号。
     pub(super) get_controller_state: usize,
     /// `TriggerHapticPulse` のスロット番号。
@@ -380,6 +392,7 @@ pub(super) const SYSTEM_SLOTS_026: SystemSlots = SystemSlots {
     get_device_to_absolute_tracking_pose: 12,
     get_tracked_device_index_for_controller_role: 18,
     get_string_tracked_device_property: 28,
+    poll_next_event: 30,
     get_controller_state: 37,
     trigger_haptic_pulse: 39,
 };
@@ -401,6 +414,7 @@ pub(super) const SYSTEM_SLOTS_022: SystemSlots = SystemSlots {
     get_device_to_absolute_tracking_pose: 11,
     get_tracked_device_index_for_controller_role: 17,
     get_string_tracked_device_property: 27,
+    poll_next_event: 29,
     get_controller_state: 33,
     trigger_haptic_pulse: 35,
 };
@@ -502,6 +516,8 @@ pub(super) struct SystemApi {
     pub(super) get_controller_index: GetTrackedDeviceIndexForControllerRoleFn,
     /// デバイスの文字列プロパティを取得する。
     pub(super) get_string_property: GetStringTrackedDevicePropertyFn,
+    /// システムイベントキューから次のイベントを取り出す（`VREvent_Quit` 検知用・任意）。
+    pub(super) poll_next_event: Option<PollNextEventFn>,
     /// コントローラ入力状態を取得する。
     pub(super) get_controller_state: GetControllerStateFn,
     /// コントローラへ触覚パルスを送る。

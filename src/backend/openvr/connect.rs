@@ -57,6 +57,7 @@ pub(super) fn connect_openvr(dll_override: Option<&str>) -> Result<OpenVrSession
                     aux_appearance: [SlotAppearanceCache::default(); 2],
                     tip_cache: [TipCacheEntry::default(); MAX_TRACKED_DEVICES],
                     gpu_textures: GpuTexturePool::default(),
+                    quit_requested: false,
                     _active_guard: active_guard,
                 });
             }
@@ -304,6 +305,9 @@ where
                         table,
                         slots.get_string_tracked_device_property,
                     )?;
+                    // システムイベント排出は終了通知保護用であり、互換ランタイムで NULL でも接続継続する。
+                    let poll_next_event =
+                        load_fn_slot::<PollNextEventFn>(table, slots.poll_next_event).ok();
                     let get_controller_state =
                         load_fn_slot::<GetControllerStateFn>(table, slots.get_controller_state)?;
                     let trigger_haptic =
@@ -314,6 +318,7 @@ where
                         get_poses,
                         get_controller_index,
                         get_string_property,
+                        poll_next_event,
                         get_controller_state,
                         trigger_haptic,
                     }

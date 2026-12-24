@@ -329,6 +329,22 @@ impl PanelRenderer {
     }
 }
 
+/// パネル配置・共存ピア数・ボタン有無に応じたミニマップ推奨描画サイズ `(width, height)` [px] を返す。
+pub const fn recommended_minimap_size(
+    placement: crate::types::PanelPlacement,
+    peer_count: usize,
+    has_buttons: bool,
+) -> (u32, u32) {
+    match placement {
+        crate::types::PanelPlacement::HeadLocked => (472, 340),
+        crate::types::PanelPlacement::Wrist if has_buttons => {
+            (464, WRIST_COMPACT_MAP_HEIGHT as u32)
+        }
+        crate::types::PanelPlacement::Wrist if peer_count >= 2 => (464, 417),
+        crate::types::PanelPlacement::Wrist => (464, 471),
+    }
+}
+
 /// 利用可能縦幅と行数から安全なボタン行間余白 [px] を算出する。
 pub(super) fn choose_button_gap(available_h: i32, rows: i32, gaps: i32) -> i32 {
     if gaps <= 0 || rows <= 0 {
