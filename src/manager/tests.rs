@@ -89,8 +89,8 @@ fn manager_triggers_button_event_and_renders_preview() {
         .iter()
         .find(|t| t.id == "record_point")
         .expect("record_point target");
-    let mid_u = (btn_target.u_min + btn_target.u_max) * 0.5;
-    let mid_v = (btn_target.v_min + btn_target.v_max) * 0.5;
+    let mid_u = f32::midpoint(btn_target.u_min, btn_target.u_max);
+    let mid_v = f32::midpoint(btn_target.v_min, btn_target.v_max);
     let local_x = (mid_u - 0.5) * config.width_m;
     let local_y = (0.5 - mid_v) * panel_h;
     let pointer_pose = panel_world.mul_mat(&Mat34::from_translation(local_x, local_y, 0.10));
@@ -656,7 +656,7 @@ fn head_locked_panel_follows_head_and_leaves_wrist_coordination() {
     // 透明度は画像側で付けるため、オーバーレイ全体の不透明度は 1.0
     assert_eq!(worker.backend.last_alpha, Some(1.0));
     assert!(worker.last_status.visible);
-    assert!(worker.last_peer_snapshot.peers.is_empty());
+    assert_eq!(worker.last_peer_snapshot.peers, []);
 
     // 内容が変わらなければ情報欄の画像は送り直さない
     worker.step_frame(Instant::now());
@@ -809,13 +809,13 @@ fn head_locked_held_trigger_swept_onto_button_does_not_trigger() {
     // パネル外で左トリガーを引いたままにする
     worker.backend.tracking.left_trigger = 1.0;
     worker.step_frame(ms(16));
-    assert!(worker.backend.haptic_devices.is_empty());
+    assert_eq!(worker.backend.haptic_devices, [] as [u32; 0]);
 
     // 握ったままボタン上へ光線を掃き入れても誤発火しないこと
     worker.backend.tracking.left_pose = Some(aim(0.5, 0.5));
     worker.step_frame(ms(32));
     assert_eq!(worker.last_hovered_id.as_deref(), Some("action"));
-    assert!(worker.backend.haptic_devices.is_empty());
+    assert_eq!(worker.backend.haptic_devices, [] as [u32; 0]);
 
     // 一度離してから引き直せば正常に押下されること
     worker.backend.tracking.left_trigger = 0.0;
@@ -956,7 +956,7 @@ fn head_locked_passive_mode_hides_buttons_skips_pointer_and_shows_info_only() {
     assert_eq!(worker.backend.last_visible, Some(false));
     assert_eq!(worker.backend.info_pose, Some(expected_info));
     assert_eq!(worker.backend.info_appearance_calls, 1);
-    assert!(worker.backend.haptic_devices.is_empty());
+    assert_eq!(worker.backend.haptic_devices, [] as [u32; 0]);
     assert!(worker.last_hovered_id.is_none());
     assert!(worker.last_cursor_uv.is_none());
     assert!(!worker.last_cursor_pressing);
@@ -1031,8 +1031,8 @@ fn pointing_alone_never_presses_and_trigger_presses_once_per_pull() {
         .cloned()
         .expect("action target");
     let (bu, bv) = (
-        (target.u_min + target.u_max) * 0.5,
-        (target.v_min + target.v_max) * 0.5,
+        f32::midpoint(target.u_min, target.u_max),
+        f32::midpoint(target.v_min, target.v_max),
     );
 
     // ボタンを指し続けるだけでは押されない

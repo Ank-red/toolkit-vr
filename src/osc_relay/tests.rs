@@ -101,7 +101,7 @@ fn decode_filters_avatar_parameters_and_sanitizes_mixed_bundles() {
                 panic!("expected bundle");
             }
         }
-        _ => panic!("expected UserCamera"),
+        super::protocol::DecodedOscDatagram::Control(_) => panic!("expected UserCamera"),
     }
 }
 

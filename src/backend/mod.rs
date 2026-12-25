@@ -1,5 +1,8 @@
 //! VR ランタイムバックエンド抽象およびテスト用 `NullBackend`。
 
+// OpenVR C ABI および Windows D3D11 COM との FFI 境界はこのモジュール配下に限定して許可する。
+#![allow(unsafe_code)]
+
 #[cfg(windows)]
 mod d3d11;
 pub mod openvr;

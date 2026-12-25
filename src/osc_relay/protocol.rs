@@ -74,6 +74,7 @@ impl MonotonicWallClock {
 }
 
 /// OSC 受信設定を検証・正規化する（ループバック限定・非ループバック／ポート 0 拒否）。
+#[allow(clippy::needless_pass_by_value)]
 pub fn validate_osc_config(config: OscConfig) -> Result<OscConfig, OscRelayError> {
     let raw = config
         .host
@@ -139,6 +140,8 @@ pub(crate) fn ephemeral_loopback_addr(ip: IpAddr) -> SocketAddr {
 
 /// Windows で UDP 送信先停止による ICMP Port Unreachable (`WSAECONNRESET`) で受信ループが阻害されないよう無効化する。
 #[cfg(windows)]
+// Winsock `WSAIoctl` (`SIO_UDP_CONNRESET`) 呼び出しのみに限定して unsafe を許可する。
+#[allow(unsafe_code)]
 pub(crate) fn disable_udp_connreset(socket: &UdpSocket) {
     use std::os::windows::io::AsRawSocket;
 
@@ -167,11 +170,11 @@ pub(crate) fn disable_udp_connreset(socket: &UdpSocket) {
         let _ = WSAIoctl(
             raw,
             SIO_UDP_CONNRESET,
-            &flag,
+            &raw const flag,
             std::mem::size_of::<u32>() as u32,
             std::ptr::null_mut(),
             0,
-            &mut returned,
+            &raw mut returned,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );

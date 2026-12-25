@@ -261,7 +261,7 @@ fn hud_buttons_turn_opaque_only_under_the_cursor() {
     // ボタン中央付近（文字のない右寄り）の不透明度を比べる
     let alpha_at = |panel: &RenderedPanel, target: &TouchTarget| {
         let x = (target.u_max * panel.width as f32) as u32 - 20;
-        let y = ((target.v_min + target.v_max) * 0.5 * panel.height as f32) as u32;
+        let y = (f32::midpoint(target.v_min, target.v_max) * panel.height as f32) as u32;
         panel.rgba[((y * panel.width + x) * 4 + 3) as usize]
     };
     let first_idle = alpha_at(&idle, &idle.targets[0]);
@@ -286,7 +286,7 @@ fn hud_info_height_matches_badges_and_applies_alpha() {
     let info = renderer.render_hud_info(&spec, 0.5);
     assert_eq!(info.width, HUD_WIDTH);
     assert_eq!(info.height, hud_info_height(&spec));
-    assert!(info.targets.is_empty());
+    assert_eq!(info.targets, []);
     let center = ((info.height / 2 * info.width + 4) * 4 + 3) as usize;
     let a = info.rgba[center];
     assert!((100..=135).contains(&a), "背景は指定の不透明度 ({a})");
@@ -442,7 +442,7 @@ fn wrist_with_image_and_no_buttons_allocates_large_map_above_bottom_bar() {
         map_bottom - map_top >= 380,
         "大型ミニマップ高さが十分あること"
     );
-    let map_mid_y = (map_top + map_bottom) / 2;
+    let map_mid_y = usize::midpoint(map_top, map_bottom);
     let mid_idx = (map_mid_y * PANEL_WIDTH as usize + 256) * 4;
     assert!(
         panel.rgba[mid_idx] > 180,
@@ -608,7 +608,7 @@ fn hud_info_renders_image_and_footer_with_clamped_height() {
     assert_eq!(footer_h, no_img_h + 14 + 300 + 14 + 34);
     let rendered = renderer.render_hud_info(&with_footer, 0.9);
     assert_eq!(rendered.height, footer_h);
-    assert!(rendered.targets.is_empty());
+    assert_eq!(rendered.targets, []);
 }
 
 #[test]
@@ -620,7 +620,7 @@ fn compose_hud_preview_returns_info_only_when_buttons_empty() {
 
     let empty_buttons = renderer.render_hud_buttons(&spec, None, 0.45);
     let info = renderer.render_hud_info(&spec, 0.85);
-    assert!(empty_buttons.targets.is_empty());
+    assert_eq!(empty_buttons.targets, []);
 
     for pos in [
         HudInfoPosition::Above,

@@ -737,7 +737,7 @@ pub(super) fn button_card_palette(
 fn mix_color(a: ColorRgba, b: ColorRgba, t: f32, alpha: u8) -> ColorRgba {
     let k = t.clamp(0.0, 1.0);
     let blend = |c1: u8, c2: u8| -> u8 {
-        ((c1 as f32) * (1.0 - k) + (c2 as f32) * k)
+        (f32::from(c1) * (1.0 - k) + f32::from(c2) * k)
             .round()
             .clamp(0.0, 255.0) as u8
     };

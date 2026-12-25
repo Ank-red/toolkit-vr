@@ -35,14 +35,14 @@ impl Canvas {
             return;
         }
 
-        let sa = src.a as f32 / 255.0;
-        let da = self.pixels[idx + 3] as f32 / 255.0;
+        let sa = f32::from(src.a) / 255.0;
+        let da = f32::from(self.pixels[idx + 3]) / 255.0;
         let out_a = sa + da * (1.0 - sa);
         if out_a <= 1e-6 {
             return;
         }
         let blend_ch = |sc: u8, dc: u8| -> u8 {
-            let val = (sc as f32 * sa + dc as f32 * da * (1.0 - sa)) / out_a;
+            let val = (f32::from(sc) * sa + f32::from(dc) * da * (1.0 - sa)) / out_a;
             val.round().clamp(0.0, 255.0) as u8
         };
         self.pixels[idx] = blend_ch(src.r, self.pixels[idx]);
@@ -64,7 +64,8 @@ impl Canvas {
         for py in y0..y1 {
             for px in x0..x1 {
                 let idx = ((py as u32 * self.width + px as u32) * 4 + 3) as usize;
-                self.pixels[idx] = (self.pixels[idx] as f32 * f).round().clamp(0.0, 255.0) as u8;
+                self.pixels[idx] =
+                    (f32::from(self.pixels[idx]) * f).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -280,11 +281,11 @@ fn fetch_pixel(img: &PanelImage, sx: i32, sy: i32) -> (f32, f32, f32, f32) {
     let cx = sx.clamp(0, img.width as i32 - 1) as u32;
     let cy = sy.clamp(0, img.height as i32 - 1) as u32;
     let idx = ((cy * img.width + cx) * 4) as usize;
-    let a = img.rgba[idx + 3] as f32 / 255.0;
+    let a = f32::from(img.rgba[idx + 3]) / 255.0;
     (
-        img.rgba[idx] as f32 * a,
-        img.rgba[idx + 1] as f32 * a,
-        img.rgba[idx + 2] as f32 * a,
+        f32::from(img.rgba[idx]) * a,
+        f32::from(img.rgba[idx + 1]) * a,
+        f32::from(img.rgba[idx + 2]) * a,
         a,
     )
 }

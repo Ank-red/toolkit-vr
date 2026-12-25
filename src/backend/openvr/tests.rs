@@ -3,6 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::abi::{
+    BUTTON_STEAMVR_TRIGGER, HmdVector3, OVERLAY_SLOTS_027, OVERLAY_SLOTS_028,
+    RenderModelComponentState, RenderModelControllerModeState, SYSTEM_SLOTS_022, SYSTEM_SLOTS_026,
+    TRIGGER_AXIS_INDEX, VrControllerState, VrEvent, VrTexture, trigger_value_from_state,
+};
+use super::ops::{apply_default_overlay_flags_with, has_rotation};
 use super::*;
 
 #[test]
@@ -145,8 +151,11 @@ fn parse_openvr_paths_json_handles_bom_null_and_dedup() {
         vec![PathBuf::from(r"F:\SteamLibrary\steamapps\common\SteamVR")]
     );
 
-    assert!(parse_openvr_paths_json(r#"{"runtime": null}"#).is_empty());
-    assert!(parse_openvr_paths_json(r#"{}"#).is_empty());
+    assert_eq!(
+        parse_openvr_paths_json(r#"{"runtime": null}"#),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(parse_openvr_paths_json(r"{}"), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -190,7 +199,7 @@ fn classify_override_candidates_distinguishes_vrclient_and_openvr_api() {
     assert_eq!(api.len(), 1);
     assert_eq!(api[0].kind, CandidateKind::OpenVrApi);
 
-    assert!(classify_override_candidates("   ").is_empty());
+    assert_eq!(classify_override_candidates("   "), []);
 }
 
 #[test]

@@ -3,7 +3,14 @@
 use std::ffi::{CString, c_char, c_void};
 use std::time::Instant;
 
-use super::abi::*;
+use super::abi::{
+    COLOR_SPACE_AUTO, COMPONENT_TIP, FindOverlayFn, GetComponentStateFn,
+    GetStringTrackedDevicePropertyFn, HmdMatrix34, PROP_RENDER_MODEL_NAME_STRING, PollNextEventFn,
+    PollNextOverlayEventFn, RENDER_MODEL_NAME_BUF, RenderModelComponentState,
+    RenderModelControllerModeState, SetOverlayFlagFn, TEXTURE_TYPE_DIRECTX, TrackedDevicePose,
+    VR_EVENT_DRIVER_REQUESTED_QUIT, VR_EVENT_PROCESS_QUIT, VR_EVENT_QUIT, VrControllerState,
+    VrEvent, VrTexture, VrTextureBounds, trigger_value_from_state,
+};
 use super::{
     INVALID_DEVICE_INDEX, INVALID_OVERLAY_HANDLE, MAX_TRACKED_DEVICES, OpenVrSession,
     TIP_REFRESH_INTERVAL, VR_OVERLAY_FLAG_HIDE_LASER_INTERSECTION,
@@ -74,7 +81,7 @@ pub(super) fn ensure_aux_overlay(
     let mut handle = INVALID_OVERLAY_HANDLE;
     // SAFETY: NUL 終端文字列と有効な出力ポインタを渡す。
     let code =
-        unsafe { (sess.overlay.create_overlay)(key_c.as_ptr(), name_c.as_ptr(), &mut handle) };
+        unsafe { (sess.overlay.create_overlay)(key_c.as_ptr(), name_c.as_ptr(), &raw mut handle) };
     if code != 0 {
         return Err(OverlayError::OpenVrOverlay {
             op: "CreateOverlay",
@@ -98,7 +105,7 @@ pub(super) fn ensure_aux_overlay(
         v_max: 1.0,
     };
     // SAFETY: 作成したばかりの有効なハンドルに対し `VrTextureBounds` 参照を渡す。
-    let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &bounds) };
+    let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &raw const bounds) };
     check_overlay_err("SetOverlayTextureBounds", bounds_code)?;
     apply_default_overlay_flags_with(sess.overlay.set_flag, handle);
     Ok(true)
@@ -181,7 +188,7 @@ pub(super) fn set_aux_pose(
     };
     let mat = HmdMatrix34 { m: transform.m };
     // SAFETY: 有効なオーバーレイハンドルと `HmdMatrix34` 参照を渡す。
-    let code = unsafe { set_transform_fn(handle, device_index, &mat) };
+    let code = unsafe { set_transform_fn(handle, device_index, &raw const mat) };
     check_overlay_err("SetOverlayTransformTrackedDeviceRelative", code)?;
     if !*shown {
         // SAFETY: 有効なオーバーレイハンドルを表示する。
@@ -197,7 +204,7 @@ pub(super) fn read_trigger_value(sess: &OpenVrSession, device_index: u32) -> f32
     let mut state = VrControllerState::default();
     let size = u32::try_from(std::mem::size_of::<VrControllerState>()).unwrap_or(u32::MAX);
     // SAFETY: 有効なデバイス番号・構造体ポインタ・構造体サイズを渡す。
-    let ok = unsafe { (sess.system.get_controller_state)(device_index, &mut state, size) };
+    let ok = unsafe { (sess.system.get_controller_state)(device_index, &raw mut state, size) };
     if ok == 0 {
         return 0.0;
     }
@@ -229,7 +236,7 @@ pub(super) fn drain_system_events_with(
     let mut quit_requested = false;
     for _ in 0..max_events {
         // SAFETY: 有効な `VrEvent` バッファと構造体サイズを渡す。
-        let has_event = unsafe { poll_fn(&mut event, event_size) };
+        let has_event = unsafe { poll_fn(&raw mut event, event_size) };
         if has_event == 0 {
             break;
         }
@@ -255,7 +262,7 @@ pub(super) fn drain_overlay_events_with(
     let mut drained = 0_usize;
     for _ in 0..max_events {
         // SAFETY: 有効なオーバーレイハンドル、`VrEvent` バッファ、構造体サイズを渡す。
-        let has_event = unsafe { poll_fn(handle, &mut event, event_size) };
+        let has_event = unsafe { poll_fn(handle, &raw mut event, event_size) };
         if has_event == 0 {
             break;
         }
@@ -271,14 +278,18 @@ fn query_hmd_adapter_hint(sess: &OpenVrSession) -> super::super::d3d11::AdapterH
     if let Some(get_output_device) = sess.system.get_output_device {
         // SAFETY: DirectX テクスチャ種別を指定し、出力先ポインタにアダプタ LUID を受け取る。
         unsafe {
-            get_output_device(&mut raw_luid, TEXTURE_TYPE_DIRECTX, std::ptr::null_mut());
+            get_output_device(
+                &raw mut raw_luid,
+                TEXTURE_TYPE_DIRECTX,
+                std::ptr::null_mut(),
+            );
         }
     }
     let mut raw_index = -1_i32;
     if let Some(get_dxgi_output_info) = sess.system.get_dxgi_output_info {
         // SAFETY: 有効な `i32` 出力ポインタに DXGI アダプタインデックスを受け取る。
         unsafe {
-            get_dxgi_output_info(&mut raw_index);
+            get_dxgi_output_info(&raw mut raw_index);
         }
     }
     super::super::d3d11::AdapterHint::from_raw(raw_luid, raw_index)
@@ -352,7 +363,7 @@ pub(super) fn upload_via_gpu_texture(
         color_space: COLOR_SPACE_AUTO,
     };
     // SAFETY: 有効なオーバーレイハンドルと、生存中の D3D11 テクスチャを指す `Texture_t` を渡す。
-    let code = unsafe { set_texture(handle, &vr_texture) };
+    let code = unsafe { set_texture(handle, &raw const vr_texture) };
     if code != 0 {
         eprintln!(
             "[toolkit-vr] SetOverlayTexture がエラーコード {code} を返したため従来方式で表示します"
@@ -412,7 +423,7 @@ fn query_tip_local(
             PROP_RENDER_MODEL_NAME_STRING,
             name_buf.as_mut_ptr(),
             RENDER_MODEL_NAME_BUF as u32,
-            &mut prop_err,
+            &raw mut prop_err,
         )
     };
     if prop_err != 0 || len <= 1 || len as usize > RENDER_MODEL_NAME_BUF {
@@ -428,9 +439,9 @@ fn query_tip_local(
         get_component_state(
             name_buf.as_ptr(),
             COMPONENT_TIP.as_ptr(),
-            &controller_state,
-            &mode_state,
-            &mut component,
+            &raw const controller_state,
+            &raw const mode_state,
+            &raw mut component,
         )
     };
     if ok == 0 {
@@ -502,7 +513,7 @@ pub(super) fn probe_overlay_exists(find_fn: FindOverlayFn, key: &str) -> bool {
     };
     let mut handle = INVALID_OVERLAY_HANDLE;
     // SAFETY: 読み取り専用の `FindOverlay` 検索であり、既存オーバーレイを変更しない。
-    let err = unsafe { find_fn(c_key.as_ptr(), &mut handle) };
+    let err = unsafe { find_fn(c_key.as_ptr(), &raw mut handle) };
     err == 0 && handle != INVALID_OVERLAY_HANDLE
 }
 

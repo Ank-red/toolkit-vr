@@ -189,8 +189,7 @@ pub(super) fn draw_text_fontdue(
 
     let ascent = font
         .horizontal_line_metrics(px)
-        .map(|m| m.ascent)
-        .unwrap_or(px * 0.82);
+        .map_or(px * 0.82, |m| m.ascent);
     let baseline_y = y as f32 + ascent;
     let mut pen_x = x as f32;
     let right_limit = x as f32 + max_width + 0.5;
@@ -209,7 +208,7 @@ pub(super) fn draw_text_fontdue(
                 if cov == 0 {
                     continue;
                 }
-                let a = ((color.a as u16 * cov as u16) / 255) as u8;
+                let a = ((u16::from(color.a) * u16::from(cov)) / 255) as u8;
                 canvas.blend_pixel(
                     gx.saturating_add(col as i32),
                     gy.saturating_add(row as i32),

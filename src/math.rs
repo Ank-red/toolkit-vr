@@ -37,6 +37,7 @@ impl Vec3 {
     }
 
     /// スカラー倍。
+    #[must_use]
     pub fn scale(self, s: f32) -> Self {
         Self::new(self.x * s, self.y * s, self.z * s)
     }
@@ -185,6 +186,7 @@ impl Mat34 {
     }
 
     /// 行列積 `self * rhs` を計算する。
+    #[must_use]
     pub fn mul_mat(&self, rhs: &Self) -> Self {
         let mut out = [[0.0_f32; 4]; 3];
         for (r, out_row) in out.iter_mut().enumerate() {
@@ -202,6 +204,7 @@ impl Mat34 {
     }
 
     /// 剛体変換（直交回転 + 平行移動）の逆行列を返す。
+    #[must_use]
     pub fn inverse_rigid(&self) -> Self {
         let r = &self.m;
         let tx = r[0][3];

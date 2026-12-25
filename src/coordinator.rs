@@ -31,8 +31,7 @@ const MAX_PEER_FILE_BYTES: u64 = 64 * 1024;
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,33 +154,30 @@ impl PeerCoordinator {
         let prev_peers: &[PeerInfo] = same_hand_cache.map_or(&[], |s| s.peers.as_slice());
         let prev_active: Option<&str> = same_hand_cache.and_then(|s| s.active_app_id.as_deref());
 
-        let mut peers = match self.scan_and_prune_peers(hand, now_ms, prev_peers) {
-            Ok(scanned) => scanned,
-            Err(_) => {
-                // 一時的な read_dir 失敗時は既存のピア一覧および選択中アクティブタブを保護する。
-                self.last_scan_at = Some(now_instant);
-                self.last_scanned_preset = Some(preset);
-                if let Some(cached) = same_hand_cache {
-                    return cached.clone();
-                }
-                let fallback_peers = vec![self.build_self_peer_info(preset, now_ms)];
-                let active_app_id = match self.read_active_peer(hand) {
-                    ActivePeerRead::Found(id) => Some(id),
-                    ActivePeerRead::Missing | ActivePeerRead::Unavailable => {
-                        Some(self.identity.app_id.clone())
-                    }
-                };
-                let is_active = active_app_id.as_deref() == Some(self.identity.app_id.as_str());
-                let snapshot = CoordinationSnapshot {
-                    peers: fallback_peers,
-                    active_app_id,
-                    is_active,
-                    stack_index: 0,
-                };
-                self.cached_hand = Some(hand);
-                self.cached_snapshot = Some(snapshot.clone());
-                return snapshot;
+        let Ok(mut peers) = self.scan_and_prune_peers(hand, now_ms, prev_peers) else {
+            // 一時的な read_dir 失敗時は既存のピア一覧および選択中アクティブタブを保護する。
+            self.last_scan_at = Some(now_instant);
+            self.last_scanned_preset = Some(preset);
+            if let Some(cached) = same_hand_cache {
+                return cached.clone();
             }
+            let fallback_peers = vec![self.build_self_peer_info(preset, now_ms)];
+            let active_app_id = match self.read_active_peer(hand) {
+                ActivePeerRead::Found(id) => Some(id),
+                ActivePeerRead::Missing | ActivePeerRead::Unavailable => {
+                    Some(self.identity.app_id.clone())
+                }
+            };
+            let is_active = active_app_id.as_deref() == Some(self.identity.app_id.as_str());
+            let snapshot = CoordinationSnapshot {
+                peers: fallback_peers,
+                active_app_id,
+                is_active,
+                stack_index: 0,
+            };
+            self.cached_hand = Some(hand);
+            self.cached_snapshot = Some(snapshot.clone());
+            return snapshot;
         };
 
         if !peers.iter().any(|p| p.app_id == self.identity.app_id) {

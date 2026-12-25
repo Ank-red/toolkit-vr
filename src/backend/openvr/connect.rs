@@ -1,10 +1,24 @@
-//! OpenVR ランタイム（`openvr_api.dll` / `vrclient_x64.dll`）への動的接続および FnTable 解決。
+//! OpenVR ランタイム（`openvr_api.dll` / `vrclient_x64.dll`）への動的接続および `FnTable` 解決。
 
 use std::ffi::{CString, c_void};
 use std::path::Path;
 
-use super::abi::*;
-use super::discovery::*;
+use super::abi::{
+    ClearOverlayTextureFn, CreateOverlayFn, DestroyOverlayFn, FindOverlayFn, GetComponentStateFn,
+    GetControllerStateFn, GetDeviceToAbsoluteTrackingPoseFn, GetDxgiOutputInfoFn,
+    GetOutputDeviceFn, GetStringTrackedDevicePropertyFn, GetTrackedDeviceIndexForControllerRoleFn,
+    HideOverlayFn, OVERLAY_SLOTS_027, OVERLAY_SLOTS_028, OverlayApi, PollNextEventFn,
+    PollNextOverlayEventFn, RENDER_MODELS_GET_COMPONENT_STATE_SLOT, RENDER_MODELS_VERSION,
+    RenderModelsApi, SYSTEM_SLOTS_022, SYSTEM_SLOTS_026, SetOverlayAlphaFn, SetOverlayFlagFn,
+    SetOverlayInputMethodFn, SetOverlayRawFn, SetOverlaySortOrderFn, SetOverlayTextureBoundsFn,
+    SetOverlayTextureFn, SetOverlayTransformTrackedDeviceRelativeFn, SetOverlayWidthInMetersFn,
+    ShowOverlayFn, SystemApi, TriggerHapticPulseFn, VrClientCoreFactoryFn, VrClientCoreVtable,
+    VrGetGenericInterfaceFn, VrInitInternalFn, VrShutdownInternalFn,
+};
+use super::discovery::{
+    CandidateKind, build_runtime_candidates, describe_init_error, is_unc_or_network_path,
+    load_dynamic_library, validate_dll_path,
+};
 use super::ops::SlotAppearanceCache;
 use super::{
     GpuTexturePool, INVALID_OVERLAY_HANDLE, MAX_TRACKED_DEVICES, OpenVrSession, RuntimeTransport,
@@ -109,7 +123,7 @@ fn try_connect_via_openvr_api(
 
     let mut init_err = 0_i32;
     // SAFETY: Overlay アプリケーション種別で OpenVR を初期化する。
-    let _token = unsafe { init_fn(&mut init_err, VR_APPLICATION_OVERLAY) };
+    let _token = unsafe { init_fn(&raw mut init_err, VR_APPLICATION_OVERLAY) };
     if init_err != 0 {
         return Err(OverlayError::OpenVrInit {
             code: init_err,
@@ -123,7 +137,7 @@ fn try_connect_via_openvr_api(
         };
         let mut err = 0_i32;
         // SAFETY: `VR_InitInternal` 成功後に FnTable インタフェースを取得する。
-        let ptr = unsafe { get_iface_fn(c_name.as_ptr(), &mut err) };
+        let ptr = unsafe { get_iface_fn(c_name.as_ptr(), &raw mut err) };
         if err != 0 || ptr.is_null() {
             Err(err)
         } else {
@@ -176,7 +190,7 @@ fn try_connect_via_vrclient(
     let core_ver = c"IVRClientCore_003";
     let mut factory_err = 0_i32;
     // SAFETY: `IVRClientCore_003` インスタンスを取得する。
-    let core_ptr = unsafe { factory_fn(core_ver.as_ptr(), &mut factory_err) };
+    let core_ptr = unsafe { factory_fn(core_ver.as_ptr(), &raw mut factory_err) };
     if core_ptr.is_null() {
         return Err(OverlayError::OpenVrInit {
             code: factory_err,
@@ -213,7 +227,7 @@ fn try_connect_via_vrclient(
         };
         let mut err = 0_i32;
         // SAFETY: `IVRClientCore::Init` 成功後に FnTable を取得する。
-        let ptr = unsafe { get_iface_fn(core_ptr, c_name.as_ptr(), &mut err) };
+        let ptr = unsafe { get_iface_fn(core_ptr, c_name.as_ptr(), &raw mut err) };
         if err != 0 || ptr.is_null() {
             Err(err)
         } else {
@@ -416,10 +430,10 @@ where
     })
 }
 
-/// FnTable 配列の指定スロットから非 NULL 関数ポインタを読み出す。
+/// `FnTable` 配列の指定スロットから非 NULL 関数ポインタを読み出す。
 ///
 /// # Safety
-/// `table` は要求した OpenVR インタフェースバージョンと一致する有効な FnTable であること。
+/// `table` は要求した OpenVR インタフェースバージョンと一致する有効な `FnTable` であること。
 unsafe fn load_fn_slot<T: Copy>(
     table: *const *const c_void,
     slot: usize,

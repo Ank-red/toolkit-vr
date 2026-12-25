@@ -170,6 +170,7 @@ pub enum HandSide {
 
 impl HandSide {
     /// 反対側の手を返す。
+    #[must_use]
     pub const fn opposite(self) -> Self {
         match self {
             Self::Left => Self::Right,
@@ -211,6 +212,7 @@ impl MountPreset {
     }
 
     /// ワンタッチ切替時の次のプリセットを返す。
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::LeftInnerWrist => Self::LeftForearm,
@@ -244,6 +246,7 @@ pub enum CoexistenceMode {
 
 impl CoexistenceMode {
     /// モードをトグルする。
+    #[must_use]
     pub const fn toggled(self) -> Self {
         match self {
             Self::ExclusiveTab => Self::StackedOffset,
@@ -456,6 +459,7 @@ pub enum ScreenSide {
 
 impl ScreenSide {
     /// 反対側を返す。
+    #[must_use]
     pub const fn opposite(self) -> Self {
         match self {
             Self::Left => Self::Right,

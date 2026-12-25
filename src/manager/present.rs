@@ -259,7 +259,7 @@ where
         let cursor_changed = cursor_moved_enough(self.last_cursor_uv, touch_update.cursor_uv);
 
         if hover_changed {
-            self.last_hovered_id = touch_update.hovered_id.clone();
+            self.last_hovered_id.clone_from(&touch_update.hovered_id);
             self.mark_panel_dirty();
             self.urgent_upload = true;
         }
@@ -292,7 +292,7 @@ where
 
         if (self.panel_dirty || self.cached_base_panel.is_none()) && can_refresh_panel {
             let base = self.render_base_panel();
-            self.last_targets = base.targets.clone();
+            self.last_targets.clone_from(&base.targets);
             self.cached_base_panel = Some(base);
             self.panel_dirty = false;
             self.cursor_dirty = true;
@@ -339,7 +339,7 @@ where
                     }
                 }
             } else if frame_error.is_none() {
-                frame_error = self.last_error.clone();
+                frame_error.clone_from(&self.last_error);
             }
         }
 
@@ -402,6 +402,7 @@ where
             .set_slot_pose(OverlaySlot::Cursor, idx, Some(&cursor_rel))
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub(super) fn update_diagnostics(
         &mut self,
         now: Instant,
