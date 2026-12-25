@@ -17,6 +17,7 @@ pub mod math;
 pub mod osc_relay;
 pub mod renderer;
 pub mod types;
+pub mod updater;
 
 pub use backend::{
     NullBackend, OverlayBackend, OverlaySlot, TrackingSnapshot,
