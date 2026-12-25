@@ -31,12 +31,14 @@ pub(super) use discovery::load_system_library;
 #[cfg(test)]
 use discovery::*;
 use ops::{
-    MAX_OVERLAY_EVENTS_PER_TICK, SlotAppearanceCache, TextureSlot, apply_default_overlay_flags,
+    MAX_OVERLAY_EVENTS_PER_TICK, SlotAppearanceCache, apply_default_overlay_flags,
     apply_overlay_flag_best_effort, check_overlay_err, drain_overlay_events_with,
     drain_system_events_with, ensure_aux_overlay, extract_valid_pose, pointer_pose_from_tip,
     probe_overlay_exists, read_trigger_value, set_aux_appearance, set_aux_pose, to_cstring,
-    upload_via_gpu_texture, valid_device_index,
+    valid_device_index,
 };
+#[cfg(windows)]
+use ops::{TextureSlot, upload_via_gpu_texture};
 
 use crate::backend::{OverlayBackend, OverlaySlot, TrackingSnapshot};
 use crate::error::OverlayError;

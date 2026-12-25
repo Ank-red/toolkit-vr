@@ -3,13 +3,14 @@
 use std::ffi::{CString, c_char, c_void};
 use std::time::Instant;
 
+#[cfg(windows)]
+use super::abi::{COLOR_SPACE_AUTO, TEXTURE_TYPE_DIRECTX, VrTexture};
 use super::abi::{
-    COLOR_SPACE_AUTO, COMPONENT_TIP, FindOverlayFn, GetComponentStateFn,
-    GetStringTrackedDevicePropertyFn, HmdMatrix34, PROP_RENDER_MODEL_NAME_STRING, PollNextEventFn,
-    PollNextOverlayEventFn, RENDER_MODEL_NAME_BUF, RenderModelComponentState,
-    RenderModelControllerModeState, SetOverlayFlagFn, TEXTURE_TYPE_DIRECTX, TrackedDevicePose,
-    VR_EVENT_DRIVER_REQUESTED_QUIT, VR_EVENT_PROCESS_QUIT, VR_EVENT_QUIT, VrControllerState,
-    VrEvent, VrTexture, VrTextureBounds, trigger_value_from_state,
+    COMPONENT_TIP, FindOverlayFn, GetComponentStateFn, GetStringTrackedDevicePropertyFn,
+    HmdMatrix34, PROP_RENDER_MODEL_NAME_STRING, PollNextEventFn, PollNextOverlayEventFn,
+    RENDER_MODEL_NAME_BUF, RenderModelComponentState, RenderModelControllerModeState,
+    SetOverlayFlagFn, TrackedDevicePose, VR_EVENT_DRIVER_REQUESTED_QUIT, VR_EVENT_PROCESS_QUIT,
+    VR_EVENT_QUIT, VrControllerState, VrEvent, VrTextureBounds, trigger_value_from_state,
 };
 use super::{
     INVALID_DEVICE_INDEX, INVALID_OVERLAY_HANDLE, MAX_TRACKED_DEVICES, OpenVrSession,
