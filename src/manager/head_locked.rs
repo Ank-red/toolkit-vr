@@ -368,7 +368,8 @@ where
 
     /// 視界固定時の左右コントローラ入力状態をリセットする。
     pub(super) fn reset_hud_hand_state(&mut self) {
-        self.hud_triggers.for_each_mut(|t| t.reset());
+        self.hud_triggers
+            .for_each_mut(super::super::gesture::TriggerState::reset);
         self.hud_prev_pressed = HandedState::new(false, false);
         self.hud_pointer_hand = None;
     }
@@ -455,7 +456,7 @@ where
                     }
                 }
             } else if !self.can_attempt_upload(now) && error.is_none() {
-                error = self.last_error.clone();
+                error.clone_from(&self.last_error);
             }
         }
         if self.last_info_pose_sent != Some(rel) {

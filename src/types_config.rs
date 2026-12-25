@@ -81,6 +81,7 @@ impl Default for OverlayUiConfig {
 
 impl OverlayUiConfig {
     /// 全数値フィールド・配列長を安全な有限範囲へクランプしたコピーを返す。
+    #[must_use]
     pub fn sanitized(&self) -> Self {
         let base = OverlayConfig::default();
         let extra_external_keys = self
@@ -210,6 +211,7 @@ impl OverlayConfig {
     }
 
     /// ホスト専用のパス項目・接続方針を保持したまま UI 設定のみをサニタイズ適用する。
+    #[allow(clippy::needless_pass_by_value)]
     pub fn apply_ui_config(&mut self, ui: OverlayUiConfig) {
         let safe = ui.sanitized();
         self.width_m = safe.width_m;

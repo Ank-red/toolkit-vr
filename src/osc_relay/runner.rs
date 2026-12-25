@@ -105,7 +105,7 @@ pub(crate) async fn try_subscribe_follower(
                             return Ok((socket, session_nonce));
                         }
                     }
-                    Ok(Ok(_)) | Ok(Err(_)) => {}
+                    Ok(Ok(_) | Err(_)) => {}
                     Err(_) => {
                         if !resent {
                             resent = true;
@@ -381,7 +381,7 @@ async fn promote_or_resubscribe(
         }
         tokio::select! {
             _ = &mut *stop_rx => return PromoteOutcome::Stopped,
-            _ = tokio::time::sleep(backoff) => {}
+            () = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(MAX_PROMOTE_BACKOFF);
     }

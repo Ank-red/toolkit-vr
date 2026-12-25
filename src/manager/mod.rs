@@ -144,7 +144,7 @@ where
                 .sync(self.config.mount_preset, now_unix_ms());
         }
         let initial_base = self.render_base_panel();
-        self.last_targets = initial_base.targets.clone();
+        self.last_targets.clone_from(&initial_base.targets);
         self.cached_base_panel = Some(initial_base);
 
         let mut next_tick_at = Instant::now();
@@ -226,7 +226,7 @@ where
                 self.renderer.encode_png(&rendered)
             } else {
                 let rendered = self.render_current_panel();
-                self.last_targets = rendered.targets.clone();
+                self.last_targets.clone_from(&rendered.targets);
                 self.renderer.encode_png(&rendered)
             };
             let _ = reply.send(res);

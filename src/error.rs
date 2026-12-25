@@ -12,7 +12,7 @@ pub enum OverlayError {
     /// OpenVR 初期化・インタフェース取得に失敗した。
     #[error("OpenVR 初期化に失敗しました (code={code}): {message}")]
     OpenVrInit {
-        /// OpenVR の EVRInitError コード。
+        /// OpenVR の `EVRInitError` コード。
         code: i32,
         /// エラー詳細メッセージ。
         message: String,
@@ -23,7 +23,7 @@ pub enum OverlayError {
     OpenVrOverlay {
         /// 失敗した操作名。
         op: &'static str,
-        /// OpenVR の EVROverlayError コード。
+        /// OpenVR の `EVROverlayError` コード。
         code: i32,
     },
 

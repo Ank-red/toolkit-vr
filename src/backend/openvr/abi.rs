@@ -497,7 +497,7 @@ pub(super) const OVERLAY_SLOTS_027: OverlaySlots = OverlaySlots {
     set_overlay_raw: 60,
 };
 
-/// OpenVR `IVRRenderModels_006` の FnTable バージョン名。
+/// OpenVR `IVRRenderModels_006` の `FnTable` バージョン名。
 pub(super) const RENDER_MODELS_VERSION: &str = "FnTable:IVRRenderModels_006";
 /// `IVRRenderModels_006` の `GetComponentState` スロット番号（`openvr_capi.h` の宣言順で 14）。
 pub(super) const RENDER_MODELS_GET_COMPONENT_STATE_SLOT: usize = 14;

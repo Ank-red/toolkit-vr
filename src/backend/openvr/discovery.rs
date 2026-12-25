@@ -545,7 +545,7 @@ fn read_registry_sz(hkey: *mut c_void, subkey: &str, value: &str) -> Option<Stri
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut cb_data,
+            &raw mut cb_data,
         )
     };
     if status != ERROR_SUCCESS || cb_data == 0 {
@@ -563,7 +563,7 @@ fn read_registry_sz(hkey: *mut c_void, subkey: &str, value: &str) -> Option<Stri
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             buf.as_mut_ptr().cast::<c_void>(),
-            &mut byte_len,
+            &raw mut byte_len,
         )
     };
     if status != ERROR_SUCCESS {
@@ -635,7 +635,7 @@ pub fn is_steamvr_running() -> bool {
         };
 
         let mut found = false;
-        if Process32FirstW(snapshot, &mut entry) != 0 {
+        if Process32FirstW(snapshot, &raw mut entry) != 0 {
             loop {
                 let nul_pos = entry
                     .sz_exe_file
@@ -647,7 +647,7 @@ pub fn is_steamvr_running() -> bool {
                     found = true;
                     break;
                 }
-                if Process32NextW(snapshot, &mut entry) == 0 {
+                if Process32NextW(snapshot, &raw mut entry) == 0 {
                     break;
                 }
             }

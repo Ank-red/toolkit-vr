@@ -138,8 +138,7 @@ config.head_locked.pointer_hand = PointerHand::Either; // 左右どちらの手�
 
 ## ドキュメント
 
-- [開発・ビルド・リリースガイド (`README/DEVELOPMENT.md`)](./README/DEVELOPMENT.md)
-- [固有コーディング規約 (`README/CODING_STANDARDS.md`)](./README/CODING_STANDARDS.md)
+- [開発規約・構成・検証コマンド (`AGENTS.md`)](./AGENTS.md)
 - [更新履歴 (`README/CHANGELOG.md`)](./README/CHANGELOG.md)
 
 ---

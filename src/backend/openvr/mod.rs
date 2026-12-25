@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 
 use libloading::Library;
 
-use abi::*;
+use abi::{
+    ClientCoreCleanupFn, HmdMatrix34, OverlayApi, RenderModelsApi, SystemApi, TrackedDevicePose,
+    VrShutdownInternalFn, VrTextureBounds,
+};
 use connect::connect_openvr;
 #[cfg(test)]
 use connect::{resolve_overlay_api, resolve_system_api};
@@ -27,7 +30,15 @@ pub use discovery::is_steamvr_running;
 pub(super) use discovery::load_system_library;
 #[cfg(test)]
 use discovery::*;
-use ops::*;
+use ops::{
+    MAX_OVERLAY_EVENTS_PER_TICK, SlotAppearanceCache, apply_default_overlay_flags,
+    apply_overlay_flag_best_effort, check_overlay_err, drain_overlay_events_with,
+    drain_system_events_with, ensure_aux_overlay, extract_valid_pose, pointer_pose_from_tip,
+    probe_overlay_exists, read_trigger_value, set_aux_appearance, set_aux_pose, to_cstring,
+    valid_device_index,
+};
+#[cfg(windows)]
+use ops::{TextureSlot, upload_via_gpu_texture};
 
 use crate::backend::{OverlayBackend, OverlaySlot, TrackingSnapshot};
 use crate::error::OverlayError;
@@ -249,8 +260,7 @@ impl OverlayBackend for OpenVrBackend {
     fn backend_name(&self) -> String {
         self.session
             .as_ref()
-            .map(|s| s.label.clone())
-            .unwrap_or_else(|| "OpenVR (未接続)".to_string())
+            .map_or_else(|| "OpenVR (未接続)".to_string(), |s| s.label.clone())
     }
 
     fn is_connected(&self) -> bool {
@@ -284,7 +294,7 @@ impl OverlayBackend for OpenVrBackend {
         let mut handle = INVALID_OVERLAY_HANDLE;
         let create_fn = sess.overlay.create_overlay;
         // SAFETY: NUL 終端文字列と有効な出力ポインタを渡す。
-        let code = unsafe { create_fn(key_c.as_ptr(), name_c.as_ptr(), &mut handle) };
+        let code = unsafe { create_fn(key_c.as_ptr(), name_c.as_ptr(), &raw mut handle) };
         if code != 0 {
             return Err(OverlayError::OpenVrOverlay {
                 op: "CreateOverlay",
@@ -306,7 +316,7 @@ impl OverlayBackend for OpenVrBackend {
             unsafe { (sess.overlay.set_input_method)(handle, VR_OVERLAY_INPUT_METHOD_NONE) };
         check_overlay_err("SetOverlayInputMethod", input_code)?;
         // SAFETY: 作成したばかりの有効なハンドルに対し `VrTextureBounds` 参照を渡す。
-        let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &bounds) };
+        let bounds_code = unsafe { (sess.overlay.set_texture_bounds)(handle, &raw const bounds) };
         check_overlay_err("SetOverlayTextureBounds", bounds_code)?;
         // ALVR / Virtual Desktop / OpenComposite 等の互換ランタイムで未実装なフラグがあっても
         // セッション切断ループに陥らないようベストエフォートで適用する。
@@ -377,7 +387,7 @@ impl OverlayBackend for OpenVrBackend {
         let mat = HmdMatrix34 { m: transform.m };
         // SAFETY: 有効なオーバーレイハンドルと `HmdMatrix34` 参照を渡す。
         let code = unsafe {
-            (sess.overlay.set_transform_relative)(sess.overlay_handle, device_index, &mat)
+            (sess.overlay.set_transform_relative)(sess.overlay_handle, device_index, &raw const mat)
         };
         check_overlay_err("SetOverlayTransformTrackedDeviceRelative", code)
     }
@@ -452,7 +462,8 @@ impl OverlayBackend for OpenVrBackend {
             v_max,
         };
         // SAFETY: 有効なオーバーレイハンドルと `VrTextureBounds` 参照を渡す。
-        let code = unsafe { (sess.overlay.set_texture_bounds)(sess.overlay_handle, &bounds) };
+        let code =
+            unsafe { (sess.overlay.set_texture_bounds)(sess.overlay_handle, &raw const bounds) };
         check_overlay_err("SetOverlayTextureBounds", code)
     }
 

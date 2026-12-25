@@ -1,0 +1,15 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+doc-valid-idents = [
+  "SteamVR",
+  "OpenVR",
+  "Direct3D",
+  "CMake",
+  "VRChat",
+  "VRCX",
+  "XSOverlay",
+  "OpenComposite",
+  "WebView",
+  "GitHub",
+  "..",
+]

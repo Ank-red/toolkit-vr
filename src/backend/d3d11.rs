@@ -280,7 +280,7 @@ fn enable_multithread_protection(device: *mut c_void) -> bool {
     // SAFETY: 有効な D3D11 デバイスに対して `IID_ID3D10_MULTITHREAD` を問い合わせる。
     let hr = unsafe {
         let qi = vtable_fn::<QueryInterfaceFn>(device, VTBL_QUERY_INTERFACE);
-        qi(device, &IID_ID3D10_MULTITHREAD, &mut mt_ptr)
+        qi(device, &IID_ID3D10_MULTITHREAD, &raw mut mt_ptr)
     };
     if hr < 0 || mt_ptr.is_null() {
         return false;
@@ -310,23 +310,22 @@ fn try_resolve_dxgi_adapter(hint: AdapterHint) -> Option<SelectedAdapter> {
     };
     let mut factory = std::ptr::null_mut();
     // SAFETY: 有効な IID と出力ポインタを渡して `IDXGIFactory1` を生成する。
-    let hr = unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory) };
+    let hr = unsafe { create_factory(&IID_IDXGIFACTORY1, &raw mut factory) };
     if hr < 0 || factory.is_null() {
         return None;
     }
 
     let adapter = find_matching_adapter(factory, hint);
-    match adapter {
-        Some(adapter) => Some(SelectedAdapter {
+    if let Some(adapter) = adapter {
+        Some(SelectedAdapter {
             adapter,
             factory,
             _dxgi_lib: dxgi_lib,
-        }),
-        None => {
-            // SAFETY: 一致アダプタが見つからなかったため factory を解放する。
-            unsafe { release(factory) };
-            None
-        }
+        })
+    } else {
+        // SAFETY: 一致アダプタが見つからなかったため factory を解放する。
+        unsafe { release(factory) };
+        None
     }
 }
 
@@ -339,7 +338,7 @@ fn find_matching_adapter(factory: *mut c_void, hint: AdapterHint) -> Option<*mut
             let hr = unsafe {
                 let enum_fn =
                     vtable_fn::<EnumAdapters1Fn>(factory, VTBL_DXGI_FACTORY1_ENUM_ADAPTERS1);
-                enum_fn(factory, idx, &mut adapter)
+                enum_fn(factory, idx, &raw mut adapter)
             };
             if hr < 0 || adapter.is_null() {
                 break;
@@ -348,7 +347,7 @@ fn find_matching_adapter(factory: *mut c_void, hint: AdapterHint) -> Option<*mut
             // SAFETY: 有効な `IDXGIAdapter1` から `DXGI_ADAPTER_DESC1` を取得する。
             let desc_hr = unsafe {
                 let get_desc = vtable_fn::<GetDesc1Fn>(adapter, VTBL_DXGI_ADAPTER1_GET_DESC1);
-                get_desc(adapter, &mut desc)
+                get_desc(adapter, &raw mut desc)
             };
             if desc_hr >= 0 && desc.adapter_luid.to_u64() == target_luid {
                 return Some(adapter);
@@ -363,7 +362,7 @@ fn find_matching_adapter(factory: *mut c_void, hint: AdapterHint) -> Option<*mut
         // SAFETY: 有効な `IDXGIFactory1` に対して指定インデックスのアダプタを取得する。
         let hr = unsafe {
             let enum_fn = vtable_fn::<EnumAdapters1Fn>(factory, VTBL_DXGI_FACTORY1_ENUM_ADAPTERS1);
-            enum_fn(factory, idx, &mut adapter)
+            enum_fn(factory, idx, &raw mut adapter)
         };
         if hr >= 0 && !adapter.is_null() {
             return Some(adapter);
@@ -391,9 +390,9 @@ fn invoke_create_device(
             std::ptr::null(),
             0,
             D3D11_SDK_VERSION,
-            &mut device,
-            &mut feature_level,
-            &mut context,
+            &raw mut device,
+            &raw mut feature_level,
+            &raw mut context,
         )
     };
     if hr < 0 || device.is_null() || context.is_null() {
@@ -494,7 +493,7 @@ impl D3d11Device {
         // SAFETY: 有効な D3D11 デバイスに対して `IID_ID3D10_MULTITHREAD` を問い合わせる。
         let hr = unsafe {
             let qi = vtable_fn::<QueryInterfaceFn>(self.device, VTBL_QUERY_INTERFACE);
-            qi(self.device, &IID_ID3D10_MULTITHREAD, &mut mt_ptr)
+            qi(self.device, &IID_ID3D10_MULTITHREAD, &raw mut mt_ptr)
         };
         if hr < 0 || mt_ptr.is_null() {
             return None;
@@ -530,7 +529,12 @@ impl D3d11Device {
         // SAFETY: 有効なデバイスに対し、初期データなしでテクスチャを作成する。
         let hr = unsafe {
             let create = vtable_fn::<CreateTexture2dFn>(self.device, VTBL_DEVICE_CREATE_TEXTURE_2D);
-            create(self.device, &desc, std::ptr::null(), &mut texture)
+            create(
+                self.device,
+                &raw const desc,
+                std::ptr::null(),
+                &raw mut texture,
+            )
         };
         if hr < 0 || texture.is_null() {
             return Err(format!("CreateTexture2D が失敗しました (0x{hr:08x})"));

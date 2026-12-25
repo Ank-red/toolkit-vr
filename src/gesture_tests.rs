@@ -30,12 +30,12 @@ fn watch_gesture_hysteresis_behaves_properly() {
     assert!(tracker.update(&hmd, &facing, &cfg));
 }
 
-fn hit(u: f32, v: f32) -> Option<PanelRayHit> {
-    Some(PanelRayHit {
+fn hit(u: f32, v: f32) -> PanelRayHit {
+    PanelRayHit {
         u,
         v,
         distance_m: 0.15,
-    })
+    }
 }
 
 fn record_target() -> Vec<TouchTarget> {
@@ -58,7 +58,7 @@ fn pointing_without_trigger_only_hovers() {
 
     for i in 0..10 {
         let upd = tracker.update(
-            hit(0.5, 0.35),
+            Some(hit(0.5, 0.35)),
             false,
             &targets,
             &cfg,
@@ -78,26 +78,26 @@ fn trigger_press_fires_once_on_rising_edge_and_respects_debounce() {
     let targets = record_target();
     let t0 = Instant::now();
 
-    let _ = tracker.update(hit(0.5, 0.35), false, &targets, &cfg, true, t0);
+    let _ = tracker.update(Some(hit(0.5, 0.35)), false, &targets, &cfg, true, t0);
 
     // 引いた瞬間に発火
     let ms = |n: u64| t0 + Duration::from_millis(n);
-    let press1 = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(50));
+    let press1 = tracker.update(Some(hit(0.5, 0.35)), true, &targets, &cfg, true, ms(50));
     assert_eq!(press1.triggered_id.as_deref(), Some("record"));
     assert!(press1.cursor_pressing);
 
     // 引いたままでは二重発火しない
-    let hold = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(600));
+    let hold = tracker.update(Some(hit(0.5, 0.35)), true, &targets, &cfg, true, ms(600));
     assert!(hold.triggered_id.is_none());
 
     // 離して引き直すと再発火する（前回から 350ms 以上経過）
-    let _ = tracker.update(hit(0.5, 0.35), false, &targets, &cfg, true, ms(650));
-    let again = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(670));
+    let _ = tracker.update(Some(hit(0.5, 0.35)), false, &targets, &cfg, true, ms(650));
+    let again = tracker.update(Some(hit(0.5, 0.35)), true, &targets, &cfg, true, ms(670));
     assert_eq!(again.triggered_id.as_deref(), Some("record"));
 
     // 前回の発火から 350ms 以内の引き直しは発火しない
-    let _ = tracker.update(hit(0.5, 0.35), false, &targets, &cfg, true, ms(700));
-    let bounced = tracker.update(hit(0.5, 0.35), true, &targets, &cfg, true, ms(720));
+    let _ = tracker.update(Some(hit(0.5, 0.35)), false, &targets, &cfg, true, ms(700));
+    let bounced = tracker.update(Some(hit(0.5, 0.35)), true, &targets, &cfg, true, ms(720));
     assert!(bounced.triggered_id.is_none());
 }
 
@@ -111,7 +111,7 @@ fn sweeping_onto_button_with_trigger_held_does_not_fire() {
     // パネル外でトリガーを引き、そのままボタンへ重ねる
     let _ = tracker.update(None, true, &targets, &cfg, true, t0);
     let swept = tracker.update(
-        hit(0.5, 0.35),
+        Some(hit(0.5, 0.35)),
         true,
         &targets,
         &cfg,
@@ -129,7 +129,7 @@ fn hits_outside_panel_or_beyond_reach_are_ignored() {
     let targets = record_target();
     let t0 = Instant::now();
 
-    let outside = tracker.update(hit(1.2, 0.35), true, &targets, &cfg, true, t0);
+    let outside = tracker.update(Some(hit(1.2, 0.35)), true, &targets, &cfg, true, t0);
     assert!(outside.cursor_uv.is_none());
     assert!(outside.triggered_id.is_none());
 

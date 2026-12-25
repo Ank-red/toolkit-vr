@@ -1,4 +1,4 @@
-//! 第 25 次改修（OverlayUiConfig・Raw フレーム・VREvent_Quit・受動接続・推奨寸法）の単体テスト。
+//! 第 25 次改修（`OverlayUiConfig`・Raw フレーム・`VREvent_Quit`・受動接続・推奨寸法）の単体テスト。
 
 use std::ffi::c_void;
 use std::sync::Arc;
