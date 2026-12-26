@@ -118,6 +118,308 @@ pub(crate) async fn try_subscribe_follower(
     }
 }
 
+enum RecvCheck {
+    Packet(usize, SocketAddr),
+    Ignore,
+    FatalStop,
+}
+
+fn classify_recv_outcome(
+    recv: std::io::Result<(usize, SocketAddr)>,
+    consecutive_recv_errors: &mut u32,
+) -> RecvCheck {
+    match recv {
+        Ok((len, src)) => {
+            *consecutive_recv_errors = 0;
+            RecvCheck::Packet(len, src)
+        }
+        Err(err) if err.kind() == ErrorKind::ConnectionReset => RecvCheck::Ignore,
+        Err(_) => {
+            *consecutive_recv_errors += 1;
+            if *consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                RecvCheck::FatalStop
+            } else {
+                RecvCheck::Ignore
+            }
+        }
+    }
+}
+
+async fn notify_yield_to_subscribers(
+    socket: &UdpSocket,
+    leader_port: u16,
+    subscribers: &mut HashMap<SocketAddr, SubscriberEntry>,
+) {
+    let now = Instant::now();
+    subscribers.retain(|_, sub| now.duration_since(sub.last_seen) <= SUBSCRIBER_TTL);
+    for (&sub_addr, sub) in subscribers.iter() {
+        if let Ok(bytes) = encode_yield(leader_port, sub.nonce) {
+            let _ = socket.send_to(&bytes, sub_addr).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_leader_datagram<F>(
+    socket: &UdpSocket,
+    leader_port: u16,
+    src: SocketAddr,
+    payload: &[u8],
+    subscribers: &mut HashMap<SocketAddr, SubscriberEntry>,
+    shared: &SharedPoseState,
+    last_emitted: &mut Option<Instant>,
+    pending_trailing_pose: &mut Option<Pose>,
+    clock: &mut MonotonicWallClock,
+    emit_interval: Duration,
+    on_pose: &F,
+) where
+    F: Fn(OscPosePacket),
+{
+    let Some(decoded) = decode_incoming_datagram(payload) else {
+        return;
+    };
+    match decoded {
+        DecodedOscDatagram::Control(ctrl) => {
+            if src.ip().is_loopback() {
+                handle_leader_control(socket, leader_port, src, ctrl, subscribers);
+            }
+        }
+        DecodedOscDatagram::UserCamera {
+            latest_pose: pose,
+            sanitized_payload,
+        } => {
+            if let Some(p) = pose {
+                record_and_emit_pose(
+                    p,
+                    shared,
+                    last_emitted,
+                    pending_trailing_pose,
+                    clock,
+                    emit_interval,
+                    on_pose,
+                );
+            }
+            let forward = sanitized_payload.as_deref().unwrap_or(payload);
+            for &sub_addr in subscribers.keys() {
+                let _ = socket.try_send_to(forward, sub_addr);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_follower_datagram<F>(
+    src: SocketAddr,
+    target_leader: SocketAddr,
+    current_nonce: i32,
+    payload: &[u8],
+    last_leader_seen: &mut Instant,
+    shared: &SharedPoseState,
+    last_emitted: &mut Option<Instant>,
+    pending_trailing_pose: &mut Option<Pose>,
+    clock: &mut MonotonicWallClock,
+    emit_interval: Duration,
+    on_pose: &F,
+) -> bool
+where
+    F: Fn(OscPosePacket),
+{
+    if src != target_leader {
+        return false;
+    }
+    let Some(decoded) = decode_incoming_datagram(payload) else {
+        return false;
+    };
+    let expected_port = target_leader.port();
+    match decoded {
+        DecodedOscDatagram::Control(RelayControl::Ack {
+            nonce,
+            leader_port: ack_port,
+        }) if nonce == current_nonce && ack_port == expected_port => {
+            *last_leader_seen = Instant::now();
+            false
+        }
+        DecodedOscDatagram::Control(RelayControl::Yield {
+            leader_port: yield_port,
+            nonce,
+        }) if yield_port == expected_port && nonce == current_nonce => true,
+        DecodedOscDatagram::Control(_) => false,
+        DecodedOscDatagram::UserCamera {
+            latest_pose: pose, ..
+        } => {
+            *last_leader_seen = Instant::now();
+            if let Some(p) = pose {
+                record_and_emit_pose(
+                    p,
+                    shared,
+                    last_emitted,
+                    pending_trailing_pose,
+                    clock,
+                    emit_interval,
+                    on_pose,
+                );
+            }
+            false
+        }
+    }
+}
+
+struct RelayLoopCtx<F> {
+    buf: Vec<u8>,
+    last_emitted: Option<Instant>,
+    pending_trailing_pose: Option<Pose>,
+    clock: MonotonicWallClock,
+    consecutive_recv_errors: u32,
+    shared: SharedPoseState,
+    emit_interval: Duration,
+    on_pose: F,
+}
+
+enum LeaderTick {
+    Continue,
+    StopGraceful,
+    StopFatal,
+}
+
+enum FollowerTick {
+    Continue,
+    Promote,
+    StopGraceful,
+    StopFatal,
+}
+
+async fn step_leader_select<F>(
+    socket: &UdpSocket,
+    leader_port: u16,
+    subscribers: &mut HashMap<SocketAddr, SubscriberEntry>,
+    stop_rx: &mut oneshot::Receiver<()>,
+    sweep: &mut tokio::time::Interval,
+    flush_timer: &mut tokio::time::Interval,
+    ctx: &mut RelayLoopCtx<F>,
+) -> LeaderTick
+where
+    F: Fn(OscPosePacket),
+{
+    tokio::select! {
+        _ = stop_rx => {
+            notify_yield_to_subscribers(socket, leader_port, subscribers).await;
+            LeaderTick::StopGraceful
+        }
+        _ = sweep.tick() => {
+            let now = Instant::now();
+            subscribers.retain(|_, sub| now.duration_since(sub.last_seen) <= SUBSCRIBER_TTL);
+            LeaderTick::Continue
+        }
+        _ = flush_timer.tick() => {
+            flush_pending_pose(
+                &mut ctx.pending_trailing_pose,
+                &mut ctx.last_emitted,
+                &mut ctx.clock,
+                ctx.emit_interval,
+                &ctx.on_pose,
+            );
+            LeaderTick::Continue
+        }
+        recv = socket.recv_from(&mut ctx.buf) => {
+            match classify_recv_outcome(recv, &mut ctx.consecutive_recv_errors) {
+                RecvCheck::Packet(len, src) => {
+                    dispatch_leader_datagram(
+                        socket,
+                        leader_port,
+                        src,
+                        &ctx.buf[..len],
+                        subscribers,
+                        &ctx.shared,
+                        &mut ctx.last_emitted,
+                        &mut ctx.pending_trailing_pose,
+                        &mut ctx.clock,
+                        ctx.emit_interval,
+                        &ctx.on_pose,
+                    );
+                    LeaderTick::Continue
+                }
+                RecvCheck::Ignore => LeaderTick::Continue,
+                RecvCheck::FatalStop => LeaderTick::StopFatal,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_follower_select<F>(
+    socket: &UdpSocket,
+    target_leader: SocketAddr,
+    current_nonce: i32,
+    app_id: &str,
+    last_leader_seen: &mut Instant,
+    stop_rx: &mut oneshot::Receiver<()>,
+    heartbeat: &mut tokio::time::Interval,
+    flush_timer: &mut tokio::time::Interval,
+    watchdog: &mut tokio::time::Interval,
+    ctx: &mut RelayLoopCtx<F>,
+) -> FollowerTick
+where
+    F: Fn(OscPosePacket),
+{
+    tokio::select! {
+        _ = stop_rx => {
+            if let Ok(unsub) = encode_unsub(current_nonce, app_id) {
+                let _ = socket.send_to(&unsub, target_leader).await;
+            }
+            FollowerTick::StopGraceful
+        }
+        _ = heartbeat.tick() => {
+            if let Ok(sub) = encode_sub(current_nonce, app_id) {
+                let _ = socket.send_to(&sub, target_leader).await;
+            }
+            FollowerTick::Continue
+        }
+        _ = flush_timer.tick() => {
+            flush_pending_pose(
+                &mut ctx.pending_trailing_pose,
+                &mut ctx.last_emitted,
+                &mut ctx.clock,
+                ctx.emit_interval,
+                &ctx.on_pose,
+            );
+            FollowerTick::Continue
+        }
+        _ = watchdog.tick() => {
+            if last_leader_seen.elapsed() >= LEADER_TIMEOUT {
+                FollowerTick::Promote
+            } else {
+                FollowerTick::Continue
+            }
+        }
+        recv = socket.recv_from(&mut ctx.buf) => {
+            match classify_recv_outcome(recv, &mut ctx.consecutive_recv_errors) {
+                RecvCheck::Packet(len, src) => {
+                    let need_promote = dispatch_follower_datagram(
+                        src,
+                        target_leader,
+                        current_nonce,
+                        &ctx.buf[..len],
+                        last_leader_seen,
+                        &ctx.shared,
+                        &mut ctx.last_emitted,
+                        &mut ctx.pending_trailing_pose,
+                        &mut ctx.clock,
+                        ctx.emit_interval,
+                        &ctx.on_pose,
+                    );
+                    if need_promote {
+                        FollowerTick::Promote
+                    } else {
+                        FollowerTick::Continue
+                    }
+                }
+                RecvCheck::Ignore => FollowerTick::Continue,
+                RecvCheck::FatalStop => FollowerTick::StopFatal,
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_relay_loop<F, R>(
     mut active: ActiveRelay,
@@ -132,10 +434,16 @@ pub(crate) async fn run_relay_loop<F, R>(
     F: Fn(OscPosePacket),
     R: Fn(OscRelayRole),
 {
-    let mut buf = vec![0u8; RECV_BUFFER_SIZE];
-    let mut last_emitted: Option<Instant> = None;
-    let mut pending_trailing_pose: Option<Pose> = None;
-    let mut clock = MonotonicWallClock::default();
+    let mut ctx = RelayLoopCtx {
+        buf: vec![0u8; RECV_BUFFER_SIZE],
+        last_emitted: None,
+        pending_trailing_pose: None,
+        clock: MonotonicWallClock::default(),
+        consecutive_recv_errors: 0,
+        shared,
+        emit_interval,
+        on_pose,
+    };
     let mut sweep = tokio::time::interval(SUBSCRIBER_SWEEP_INTERVAL);
     sweep.tick().await;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -147,7 +455,6 @@ pub(crate) async fn run_relay_loop<F, R>(
 
     let ip = bind_addr.ip();
     let leader_port = bind_addr.port();
-    let mut consecutive_recv_errors = 0_u32;
 
     loop {
         match &mut active {
@@ -155,71 +462,22 @@ pub(crate) async fn run_relay_loop<F, R>(
                 socket,
                 subscribers,
             } => {
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        let now = Instant::now();
-                        subscribers.retain(|_, sub| now.duration_since(sub.last_seen) <= SUBSCRIBER_TTL);
-                        for (&sub_addr, sub) in subscribers.iter() {
-                            if let Ok(bytes) = encode_yield(leader_port, sub.nonce) {
-                                let _ = socket.send_to(&bytes, sub_addr).await;
-                            }
-                        }
+                match step_leader_select(
+                    socket,
+                    leader_port,
+                    subscribers,
+                    &mut stop_rx,
+                    &mut sweep,
+                    &mut flush_timer,
+                    &mut ctx,
+                )
+                .await
+                {
+                    LeaderTick::Continue => {}
+                    LeaderTick::StopGraceful => break,
+                    LeaderTick::StopFatal => {
+                        on_role(OscRelayRole::Stopped);
                         break;
-                    }
-                    _ = sweep.tick() => {
-                        let now = Instant::now();
-                        subscribers.retain(|_, sub| now.duration_since(sub.last_seen) <= SUBSCRIBER_TTL);
-                    }
-                    _ = flush_timer.tick() => {
-                        flush_pending_pose(&mut pending_trailing_pose, &mut last_emitted, &mut clock, emit_interval, &on_pose);
-                    }
-                    recv = socket.recv_from(&mut buf) => {
-                        let (len, src) = match recv {
-                            Ok(pair) => {
-                                consecutive_recv_errors = 0;
-                                pair
-                            }
-                            Err(err) if err.kind() == ErrorKind::ConnectionReset => continue,
-                            Err(_) => {
-                                consecutive_recv_errors += 1;
-                                if consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                                    on_role(OscRelayRole::Stopped);
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-                        let payload = &buf[..len];
-                        let Some(decoded) = decode_incoming_datagram(payload) else {
-                            continue;
-                        };
-                        match decoded {
-                            DecodedOscDatagram::Control(ctrl) => {
-                                if src.ip().is_loopback() {
-                                    handle_leader_control(socket, leader_port, src, ctrl, subscribers);
-                                }
-                            }
-                            DecodedOscDatagram::UserCamera {
-                                latest_pose: pose,
-                                sanitized_payload,
-                            } => {
-                                if let Some(p) = pose {
-                                    record_and_emit_pose(
-                                        p,
-                                        &shared,
-                                        &mut last_emitted,
-                                        &mut pending_trailing_pose,
-                                        &mut clock,
-                                        emit_interval,
-                                        &on_pose,
-                                    );
-                                }
-                                let forward = sanitized_payload.as_deref().unwrap_or(payload);
-                                for &sub_addr in subscribers.keys() {
-                                    let _ = socket.try_send_to(forward, sub_addr);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -229,97 +487,39 @@ pub(crate) async fn run_relay_loop<F, R>(
                 session_nonce,
                 last_leader_seen,
             } => {
-                let target_leader = *leader_addr;
-                let expected_port = target_leader.port();
-                let current_nonce = *session_nonce;
-                let mut need_promote = false;
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        if let Ok(unsub) = encode_unsub(current_nonce, &app_id) {
-                            let _ = socket.send_to(&unsub, target_leader).await;
-                        }
+                let tick = step_follower_select(
+                    socket,
+                    *leader_addr,
+                    *session_nonce,
+                    &app_id,
+                    last_leader_seen,
+                    &mut stop_rx,
+                    &mut heartbeat,
+                    &mut flush_timer,
+                    &mut watchdog,
+                    &mut ctx,
+                )
+                .await;
+                match tick {
+                    FollowerTick::Continue => {}
+                    FollowerTick::StopGraceful => break,
+                    FollowerTick::StopFatal => {
+                        on_role(OscRelayRole::Stopped);
                         break;
                     }
-                    _ = heartbeat.tick() => {
-                        if let Ok(sub) = encode_sub(current_nonce, &app_id) {
-                            let _ = socket.send_to(&sub, target_leader).await;
-                        }
-                    }
-                    _ = flush_timer.tick() => {
-                        flush_pending_pose(&mut pending_trailing_pose, &mut last_emitted, &mut clock, emit_interval, &on_pose);
-                    }
-                    _ = watchdog.tick() => {
-                        if last_leader_seen.elapsed() >= LEADER_TIMEOUT {
-                            need_promote = true;
-                        }
-                    }
-                    recv = socket.recv_from(&mut buf) => {
-                        let (len, src) = match recv {
-                            Ok(pair) => {
-                                consecutive_recv_errors = 0;
-                                pair
+                    FollowerTick::Promote => {
+                        match promote_or_resubscribe(ip, bind_addr, &app_id, &mut stop_rx).await {
+                            PromoteOutcome::Ready(new_active, role) => {
+                                active = new_active;
+                                ctx.consecutive_recv_errors = 0;
+                                on_role(role);
                             }
-                            Err(err) if err.kind() == ErrorKind::ConnectionReset => continue,
-                            Err(_) => {
-                                consecutive_recv_errors += 1;
-                                if consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                                    on_role(OscRelayRole::Stopped);
-                                    break;
-                                }
-                                continue;
+                            PromoteOutcome::Conflict => {
+                                on_role(OscRelayRole::Conflict);
+                                break;
                             }
-                        };
-                        if src != target_leader {
-                            continue;
+                            PromoteOutcome::Stopped => break,
                         }
-                        let Some(decoded) = decode_incoming_datagram(&buf[..len]) else {
-                            continue;
-                        };
-                        match decoded {
-                            DecodedOscDatagram::Control(RelayControl::Ack {
-                                nonce,
-                                leader_port: ack_port,
-                            }) if nonce == current_nonce && ack_port == expected_port => {
-                                *last_leader_seen = Instant::now();
-                            }
-                            DecodedOscDatagram::Control(RelayControl::Yield {
-                                leader_port: yield_port,
-                                nonce,
-                            }) if yield_port == expected_port && nonce == current_nonce => {
-                                need_promote = true;
-                            }
-                            DecodedOscDatagram::Control(_) => {}
-                            DecodedOscDatagram::UserCamera {
-                                latest_pose: pose, ..
-                            } => {
-                                *last_leader_seen = Instant::now();
-                                if let Some(p) = pose {
-                                    record_and_emit_pose(
-                                        p,
-                                        &shared,
-                                        &mut last_emitted,
-                                        &mut pending_trailing_pose,
-                                        &mut clock,
-                                        emit_interval,
-                                        &on_pose,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                if need_promote {
-                    match promote_or_resubscribe(ip, bind_addr, &app_id, &mut stop_rx).await {
-                        PromoteOutcome::Ready(new_active, role) => {
-                            active = new_active;
-                            consecutive_recv_errors = 0;
-                            on_role(role);
-                        }
-                        PromoteOutcome::Conflict => {
-                            on_role(OscRelayRole::Conflict);
-                            break;
-                        }
-                        PromoteOutcome::Stopped => break,
                     }
                 }
             }

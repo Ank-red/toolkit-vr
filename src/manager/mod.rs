@@ -18,7 +18,7 @@ use head_locked::{HandedState, render_head_locked_preview};
 use mailbox::{MailboxBatch, WorkerMailbox};
 use present::{DiagnosticsFrameInput, peers_differ_visibly, pointer_hit, pointer_ray_pose};
 
-use crate::backend::{OverlayBackend, OverlaySlot};
+use crate::backend::{OverlayBackend, OverlaySlot, TrackingSnapshot};
 use crate::coordinator::{CoordinationSnapshot, PeerCoordinator, now_unix_ms};
 use crate::gesture::{
     TouchTarget, TouchTracker, TouchUpdate, TriggerState, WatchGestureMetrics,
@@ -28,7 +28,7 @@ use crate::math::{Mat34, PanelRayHit, compute_mount_matrix};
 use crate::renderer::{PANEL_HEIGHT, PANEL_WIDTH, PanelRenderer, RenderedPanel};
 use crate::types::{
     AppIdentity, CoexistenceMode, HandSide, MountPreset, OverlayConfig, OverlayDiagnostics,
-    OverlayEvent, OverlayRuntimeStatus, PanelPlacement, PanelSpec,
+    OverlayEvent, OverlayRuntimeStatus, PanelPlacement, PanelSpec, TouchConfig,
 };
 
 /// SteamVR 接続時のフレーム更新間隔（約 60Hz）。
@@ -312,116 +312,133 @@ where
         self.config.placement == PanelPlacement::HeadLocked
     }
 
-    fn step_frame(&mut self, now: Instant) {
-        // 1. SteamVR 未接続時は受動監視と一定間隔で自動再接続を試行
-        if !self.backend.is_connected() {
-            let runtime_available = if self.config.passive_connect {
-                self.backend.is_runtime_available()
-            } else {
-                true
-            };
-
-            if !runtime_available {
-                // プロセス停止が確認できたため終了待機ガードを解除し、次回の起動時に即接続できるようにする
-                self.wait_for_runtime_exit_since = None;
-                self.last_error = Some(
-                    "SteamVR が起動すると自動で接続します（強制起動は行いません）".to_string(),
-                );
-            } else if let Some(wait_since) = self.wait_for_runtime_exit_since
-                && now.saturating_duration_since(wait_since) < QUIT_EXIT_WAIT_TIMEOUT
-            {
-                self.last_error = Some("SteamVR の終了完了を待機中です".to_string());
-            } else {
-                self.wait_for_runtime_exit_since = None;
-                let should_retry = self
-                    .last_reconnect_attempt
-                    .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_INTERVAL);
-                if should_retry {
-                    self.last_reconnect_attempt = Some(now);
-                    match self
-                        .backend
-                        .try_connect(self.config.openvr_dll_path.as_deref())
-                    {
-                        Ok(()) => {
-                            let key = format!("toolkit-vr.{}", self.identity.app_id);
-                            match self
-                                .backend
-                                .ensure_overlay(&key, &self.identity.display_name)
-                            {
-                                Ok(()) => {
-                                    self.last_error = None;
-                                    self.reset_session_caches();
-                                    // カーソル専用オーバーレイを作れない場合はパネル画像へ合成して表示する
-                                    let cursor_key = format!("{key}.cursor");
-                                    let cursor_name =
-                                        format!("{} cursor", self.identity.display_name);
-                                    self.cursor_overlay_ready = self
-                                        .backend
-                                        .ensure_slot_overlay(
-                                            OverlaySlot::Cursor,
-                                            &cursor_key,
-                                            &cursor_name,
-                                        )
-                                        .unwrap_or(false);
-                                }
-                                Err(e) => {
-                                    self.last_error = Some(e.to_string());
-                                    self.backend.disconnect();
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            self.last_error = Some(e.to_string());
-                        }
-                    }
-                }
-            }
-
-            if !self.backend.is_connected() {
-                self.last_interaction_locked = false;
-                if !self.is_head_locked() {
-                    let prev_peers = self.last_peer_snapshot.peers.clone();
-                    let prev_active = self.last_peer_snapshot.active_app_id.clone();
-                    let peer_snap = self
-                        .coordinator
-                        .sync(self.config.mount_preset, now_unix_ms());
-                    if peers_differ_visibly(&peer_snap.peers, &prev_peers)
-                        || peer_snap.active_app_id != prev_active
-                    {
-                        self.panel_dirty = true;
-                    }
-                    self.last_peer_snapshot = peer_snap;
-                }
-
-                let (effective_preset, auto_evaded, effective_sort_order) =
-                    self.effective_mount_state(false);
-                if let Some(diag_err) = self.update_diagnostics(
-                    now,
-                    DiagnosticsFrameInput {
-                        visible: false,
-                        effective_mount_preset: effective_preset,
-                        auto_evaded,
-                        effective_sort_order,
-                        tracking: None,
-                        panel_world: None,
-                        touch_hit: None,
-                        watch_metrics: None,
-                        interaction_locked: false,
-                        trigger_pressed: false,
-                        cursor_pressing: false,
-                    },
-                ) && self.last_error.is_none()
-                {
-                    self.last_error = Some(diag_err);
-                }
-                self.sync_status_snapshot(false, effective_preset, auto_evaded);
-                return;
-            }
+    /// SteamVR 未接続時に受動監視・自動再接続を行い、接続完了なら `true`、未接続維持なら状態同期して `false` を返す。
+    fn ensure_connected_or_sync_idle(&mut self, now: Instant) -> bool {
+        if self.backend.is_connected() {
+            return true;
         }
 
-        let mut frame_error: Option<String> = None;
+        let runtime_available = if self.config.passive_connect {
+            self.backend.is_runtime_available()
+        } else {
+            true
+        };
 
-        // 2. HMD および両手コントローラ姿勢の取得（タッチ操作ロック先行判定のため先に取得）
+        if !runtime_available {
+            self.wait_for_runtime_exit_since = None;
+            self.last_error =
+                Some("SteamVR が起動すると自動で接続します（強制起動は行いません）".to_string());
+        } else if let Some(wait_since) = self.wait_for_runtime_exit_since
+            && now.saturating_duration_since(wait_since) < QUIT_EXIT_WAIT_TIMEOUT
+        {
+            self.last_error = Some("SteamVR の終了完了を待機中です".to_string());
+        } else {
+            self.wait_for_runtime_exit_since = None;
+            self.try_reconnect_if_due(now);
+        }
+
+        if self.backend.is_connected() {
+            return true;
+        }
+
+        self.last_interaction_locked = false;
+        if !self.is_head_locked() {
+            self.sync_peer_coordinator(self.config.mount_preset);
+        }
+
+        let (effective_preset, auto_evaded, effective_sort_order) =
+            self.effective_mount_state(false);
+        if let Some(diag_err) = self.update_diagnostics(
+            now,
+            DiagnosticsFrameInput {
+                visible: false,
+                effective_mount_preset: effective_preset,
+                auto_evaded,
+                effective_sort_order,
+                tracking: None,
+                panel_world: None,
+                touch_hit: None,
+                watch_metrics: None,
+                interaction_locked: false,
+                trigger_pressed: false,
+                cursor_pressing: false,
+            },
+        ) && self.last_error.is_none()
+        {
+            self.last_error = Some(diag_err);
+        }
+        self.sync_status_snapshot(false, effective_preset, auto_evaded);
+        false
+    }
+
+    fn try_reconnect_if_due(&mut self, now: Instant) {
+        let should_retry = self
+            .last_reconnect_attempt
+            .is_none_or(|t| now.saturating_duration_since(t) >= RECONNECT_INTERVAL);
+        if !should_retry {
+            return;
+        }
+        self.last_reconnect_attempt = Some(now);
+        if let Err(e) = self
+            .backend
+            .try_connect(self.config.openvr_dll_path.as_deref())
+        {
+            self.last_error = Some(e.to_string());
+            return;
+        }
+
+        let key = format!("toolkit-vr.{}", self.identity.app_id);
+        match self
+            .backend
+            .ensure_overlay(&key, &self.identity.display_name)
+        {
+            Ok(()) => {
+                self.last_error = None;
+                self.reset_session_caches();
+                let cursor_key = format!("{key}.cursor");
+                let cursor_name = format!("{} cursor", self.identity.display_name);
+                self.cursor_overlay_ready = self
+                    .backend
+                    .ensure_slot_overlay(OverlaySlot::Cursor, &cursor_key, &cursor_name)
+                    .unwrap_or(false);
+            }
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                self.backend.disconnect();
+            }
+        }
+    }
+
+    fn sync_peer_coordinator(&mut self, preset: MountPreset) {
+        let prev_peers = self.last_peer_snapshot.peers.clone();
+        let prev_active = self.last_peer_snapshot.active_app_id.clone();
+        let peer_snap = self.coordinator.sync(preset, now_unix_ms());
+        if peers_differ_visibly(&peer_snap.peers, &prev_peers)
+            || peer_snap.active_app_id != prev_active
+        {
+            self.mark_panel_dirty();
+        }
+        self.last_peer_snapshot = peer_snap;
+    }
+
+    fn probe_external_conflicts_if_due(&mut self, now: Instant) {
+        let should_probe = self
+            .last_conflict_probe
+            .is_none_or(|t| now.saturating_duration_since(t) >= CONFLICT_PROBE_INTERVAL);
+        if !should_probe {
+            return;
+        }
+        self.last_conflict_probe = Some(now);
+        let conflicts = self
+            .backend
+            .detect_external_overlays(&self.config.extra_external_keys);
+        if conflicts != self.external_conflicts {
+            self.external_conflicts = conflicts;
+            self.mark_panel_dirty();
+        }
+    }
+
+    fn poll_tracking_or_disconnect(&mut self, now: Instant) -> Option<TrackingSnapshot> {
         let tracking = match self.backend.poll_tracking() {
             Ok(t) => t,
             Err(e) => {
@@ -432,7 +449,7 @@ where
                 self.last_error = Some(e.to_string());
                 self.backend.disconnect();
                 self.finish_disconnected_frame(now);
-                return;
+                return None;
             }
         };
         // OpenVR 内部イベントキュー溢れによる長時間稼働ハングを防止し、終了要求を即時検知する
@@ -444,7 +461,7 @@ where
                 "SteamVR の終了要求を受信したため安全に切断しました".to_string(),
             );
             self.finish_disconnected_frame(now);
-            return;
+            return None;
         }
         if self.config.passive_connect && !self.backend.is_runtime_available() {
             self.wait_for_runtime_exit_since = None;
@@ -453,23 +470,93 @@ where
                 "SteamVR が終了したため待機状態へ戻りました".to_string(),
             );
             self.finish_disconnected_frame(now);
+            return None;
+        }
+        Some(tracking)
+    }
+
+    fn precheck_interaction_lock(
+        &self,
+        tracking: &TrackingSnapshot,
+        safe_touch: &TouchConfig,
+        safe_width_m: f32,
+        panel_height_m: f32,
+    ) -> bool {
+        if !self.visibility.is_visible() {
+            return false;
+        }
+        let prev_preset = self.last_effective_mount_preset;
+        let prev_mount_pose = match prev_preset.hand_side() {
+            HandSide::Left => tracking.left_pose,
+            HandSide::Right => tracking.right_pose,
+        };
+        let prev_ray = pointer_ray_pose(tracking, prev_preset.hand_side().opposite());
+        let (Some(m_pose), Some(t_ray)) = (prev_mount_pose.filter(Mat34::is_finite), prev_ray)
+        else {
+            return false;
+        };
+        let prev_stack_idx = match self.config.coexistence_mode {
+            CoexistenceMode::ExclusiveTab => 0,
+            CoexistenceMode::StackedOffset => self.last_peer_snapshot.stack_index,
+        };
+        let prev_rel = compute_mount_matrix(
+            prev_preset,
+            &self.config.custom_offset,
+            prev_stack_idx,
+            panel_height_m,
+        );
+        let prev_panel_world = m_pose.mul_mat(&prev_rel);
+        pointer_hit(
+            &t_ray,
+            &prev_panel_world,
+            safe_touch,
+            safe_width_m,
+            panel_height_m,
+        )
+        .is_some_and(|hit| is_hit_in_interaction_zone(hit, safe_touch))
+    }
+
+    fn evaluate_watch_and_peer_visibility(
+        &mut self,
+        valid_hmd: Option<&Mat34>,
+        valid_panel_world: Option<&Mat34>,
+        interaction_locked: bool,
+    ) -> bool {
+        let watch_ok = if !self.config.watch_gesture.enabled {
+            valid_panel_world.is_some()
+        } else if let (Some(hmd), Some(pw)) = (valid_hmd, valid_panel_world) {
+            self.visibility.update_with_interaction_lock(
+                hmd,
+                pw,
+                &self.config.watch_gesture,
+                interaction_locked,
+            )
+        } else {
+            self.visibility.reset();
+            false
+        };
+        let peer_ok = match self.config.coexistence_mode {
+            CoexistenceMode::ExclusiveTab => self.last_peer_snapshot.is_active,
+            CoexistenceMode::StackedOffset => true,
+        };
+        watch_ok && peer_ok
+    }
+
+    fn step_frame(&mut self, now: Instant) {
+        // 1. SteamVR 未接続時は受動監視と一定間隔で自動再接続を試行
+        if !self.ensure_connected_or_sync_idle(now) {
             return;
         }
 
+        let mut frame_error: Option<String> = None;
+
+        // 2. HMD および両手コントローラ姿勢の取得（タッチ操作ロック先行判定のため先に取得）
+        let Some(tracking) = self.poll_tracking_or_disconnect(now) else {
+            return;
+        };
+
         // 3. 定期的な外部オーバーレイ（OVR Toolkit / XSOverlay / VRCX 等）干渉プローブ
-        let should_probe = self
-            .last_conflict_probe
-            .is_none_or(|t| now.saturating_duration_since(t) >= CONFLICT_PROBE_INTERVAL);
-        if should_probe {
-            self.last_conflict_probe = Some(now);
-            let conflicts = self
-                .backend
-                .detect_external_overlays(&self.config.extra_external_keys);
-            if conflicts != self.external_conflicts {
-                self.external_conflicts = conflicts;
-                self.mark_panel_dirty();
-            }
-        }
+        self.probe_external_conflicts_if_due(now);
 
         // 視界固定の場合は専用の処理へ分岐する
         if self.is_head_locked() {
@@ -487,41 +574,8 @@ where
 
         // 4. 操作ロック中（反対手でパネルを指している）かを直前プリセット基準で先行判定し、
         //    操作中の自動退避／自動復帰によるパネルワープを抑止する。
-        let precheck_interaction_locked = if self.visibility.is_visible() {
-            let prev_preset = self.last_effective_mount_preset;
-            let prev_mount_pose = match prev_preset.hand_side() {
-                HandSide::Left => tracking.left_pose,
-                HandSide::Right => tracking.right_pose,
-            };
-            let prev_ray = pointer_ray_pose(&tracking, prev_preset.hand_side().opposite());
-            if let (Some(m_pose), Some(t_ray)) =
-                (prev_mount_pose.filter(Mat34::is_finite), prev_ray)
-            {
-                let prev_stack_idx = match self.config.coexistence_mode {
-                    CoexistenceMode::ExclusiveTab => 0,
-                    CoexistenceMode::StackedOffset => self.last_peer_snapshot.stack_index,
-                };
-                let prev_rel = compute_mount_matrix(
-                    prev_preset,
-                    &self.config.custom_offset,
-                    prev_stack_idx,
-                    panel_height_m,
-                );
-                let prev_panel_world = m_pose.mul_mat(&prev_rel);
-                pointer_hit(
-                    &t_ray,
-                    &prev_panel_world,
-                    &safe_touch,
-                    safe_width_m,
-                    panel_height_m,
-                )
-                .is_some_and(|hit| is_hit_in_interaction_zone(hit, &safe_touch))
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let precheck_interaction_locked =
+            self.precheck_interaction_lock(&tracking, &safe_touch, safe_width_m, panel_height_m);
 
         // 5. 自動退避を反映した実効マウント位置・描画順とピア調停の同期
         let (effective_mount_preset, auto_evaded, effective_sort_order) =
@@ -534,15 +588,7 @@ where
             self.last_auto_evaded = auto_evaded;
         }
 
-        let prev_peers = self.last_peer_snapshot.peers.clone();
-        let prev_active = self.last_peer_snapshot.active_app_id.clone();
-        let peer_snap = self.coordinator.sync(effective_mount_preset, now_unix_ms());
-        if peers_differ_visibly(&peer_snap.peers, &prev_peers)
-            || peer_snap.active_app_id != prev_active
-        {
-            self.mark_panel_dirty();
-        }
-        self.last_peer_snapshot = peer_snap;
+        self.sync_peer_coordinator(effective_mount_preset);
 
         // 6. オーバーレイ基本属性（幅・不透明度・描画順・入力方式・UV 範囲・OpenVR フラグ）の反映
         // 失敗時はエラーを記録し、全項目成功するまで次フレームで自動リトライする。
@@ -635,26 +681,11 @@ where
                 }
             }
 
-            let watch_ok = if !self.config.watch_gesture.enabled {
-                valid_panel_world.is_some()
-            } else if let (Some(hmd), Some(pw)) = (valid_hmd.as_ref(), valid_panel_world.as_ref()) {
-                self.visibility.update_with_interaction_lock(
-                    hmd,
-                    pw,
-                    &self.config.watch_gesture,
-                    interaction_locked,
-                )
-            } else {
-                self.visibility.reset();
-                false
-            };
-
-            let peer_ok = match self.config.coexistence_mode {
-                CoexistenceMode::ExclusiveTab => self.last_peer_snapshot.is_active,
-                CoexistenceMode::StackedOffset => true,
-            };
-
-            visible_now = watch_ok && peer_ok;
+            visible_now = self.evaluate_watch_and_peer_visibility(
+                valid_hmd.as_ref(),
+                valid_panel_world.as_ref(),
+                interaction_locked,
+            );
 
             touch_update = self.touch.update(
                 touch_hit,
@@ -751,4 +782,5 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::cognitive_complexity)]
 mod tests;
