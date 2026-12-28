@@ -65,9 +65,6 @@ jobs:
       - name: Run tests (no default features)
         run: cargo test --no-default-features
 
-      - name: Run tests (osc-relay only)
-        run: cargo test --no-default-features --features osc-relay
-
   release:
     name: Release & Publish
     needs: verify

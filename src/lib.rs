@@ -13,8 +13,6 @@ pub mod error;
 pub mod gesture;
 pub mod manager;
 pub mod math;
-#[cfg(feature = "osc-relay")]
-pub mod osc_relay;
 pub mod renderer;
 pub mod types;
 pub mod updater;
