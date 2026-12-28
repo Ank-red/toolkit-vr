@@ -515,8 +515,10 @@ impl OverlayBackend for OpenVrBackend {
         if sess.overlay_handle == INVALID_OVERLAY_HANDLE {
             return Ok(());
         }
-        let expected_len = (width as usize) * (height as usize) * 4;
-        if rgba.len() != expected_len {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected_len != Some(rgba.len()) {
             return Err(OverlayError::Render(
                 "RGBA バッファ長が寸法と一致しません".into(),
             ));

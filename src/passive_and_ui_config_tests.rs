@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{NullBackend, OverlayBackend, TrackingSnapshot};
 use crate::error::OverlayError;
 use crate::manager::VrOverlayManager;
-use crate::renderer::recommended_minimap_size;
+use crate::renderer::{recommended_minimap_size, recommended_minimap_size_with_badges};
 use crate::types::{
     AppIdentity, MINIMAP_RAW_HEADER_BYTES, OverlayConfig, OverlayRuntimeStatus, OverlayUiConfig,
     PanelImage, PanelPlacement, PanelSpec,
@@ -88,6 +88,10 @@ fn recommended_minimap_size_and_status_helpers_match_layout() {
     assert_eq!(
         recommended_minimap_size(PanelPlacement::Wrist, 2, false),
         (464, 417)
+    );
+    assert_eq!(
+        recommended_minimap_size_with_badges(PanelPlacement::Wrist, 0, false, 2),
+        (464, 427)
     );
     assert_eq!(
         recommended_minimap_size(PanelPlacement::Wrist, 0, true),

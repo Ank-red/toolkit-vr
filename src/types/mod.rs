@@ -610,20 +610,16 @@ impl HeadLockedConfig {
     }
 }
 
-#[path = "types_config.rs"]
 mod config;
 pub use config::{DEFAULT_MAX_UPLOAD_HZ, OverlayConfig, OverlayUiConfig};
 
-#[path = "types_image.rs"]
 mod image;
 pub use image::{MAX_PANEL_IMAGE_DIM, MINIMAP_RAW_HEADER_BYTES, PanelImage};
 
-#[path = "types_runtime.rs"]
 mod runtime;
 pub use runtime::{
     OverlayDiagnostics, OverlayEvent, OverlayRuntimeStatus, PeerInfo, PoseDiagnostics,
 };
 
 #[cfg(test)]
-#[path = "types_tests.rs"]
 mod tests;
