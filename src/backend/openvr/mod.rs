@@ -341,8 +341,12 @@ impl OverlayBackend for OpenVrBackend {
         }
 
         // SAFETY: OpenVR 標準ロール定数を渡して左右コントローラ番号を取得する。
-        let left_raw = unsafe { (sess.system.get_controller_index)(CONTROLLER_ROLE_LEFT) };
-        let right_raw = unsafe { (sess.system.get_controller_index)(CONTROLLER_ROLE_RIGHT) };
+        let (left_raw, right_raw) = unsafe {
+            (
+                (sess.system.get_controller_index)(CONTROLLER_ROLE_LEFT),
+                (sess.system.get_controller_index)(CONTROLLER_ROLE_RIGHT),
+            )
+        };
 
         let hmd = extract_valid_pose(&poses, HMD_DEVICE_INDEX);
         let left_controller_index = valid_device_index(left_raw);

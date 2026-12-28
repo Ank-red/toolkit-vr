@@ -36,12 +36,13 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-cognitive_complexity = "warn"
-unwrap_used = "deny"
-expect_used = "deny"
 dbg_macro = "deny"
+expect_used = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "deny"
+cognitive_complexity = "warn"
+undocumented_unsafe_blocks = "warn"
 # 2D ラスタ描画・3D 座標変換クレートの数値キャストおよび設定構造体特性に伴う過剰警告を抑制
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
