@@ -19,15 +19,14 @@
 - `src/coordinator.rs`: `%LOCALAPPDATA%/toolkit-vr/peers/` を介した複数アプリ間の競合検知とタブ／スタック切替調停
 - `src/renderer/`: 512×640 パネル＆視界固定 HUD 描画・`wuff` + `fontdue` フォント描画・2D RGBA キャンバス
 - `src/manager/`: バックグラウンドワーカー・メールボックス・視界固定 HUD 制御・診断ログ出力保護
-- `src/osc_relay/`: ループバック限定 OSC リレー（`osc-relay` feature 有効時）
 - `src/types*.rs` / `src/error.rs`: 公開データ型と `thiserror` ベースエラー型
 
 ## 3. リポジトリ固有の境界制約
 
 - **アプリ非依存・ゼロ CMake**: Tauri や特定アプリの業務ロジック・依存を持ち込まない。`libloading` による実行時動的ロードを維持し、非 VR 環境でもパニック・クラッシュしない安全なフォールバックを保つ。
-- **FFI と `unsafe` 境界の限定**: クレート全体で `unsafe_code = "deny"` とし、`unsafe` は `src/backend/`（OpenVR C ABI / D3D11 COM）と `src/osc_relay/protocol.rs` の `disable_udp_connreset`（Windows `WSAIoctl`）のみに限定して `// SAFETY:` コメントと C ABI サイズ検証テスト（`openvr_abi_struct_sizes_match_c_spec`）を維持する。
+- **FFI と `unsafe` 境界の限定**: クレート全体で `unsafe_code = "deny"` とし、`unsafe` は `src/backend/`（OpenVR C ABI / D3D11 COM）のみに限定して `// SAFETY:` コメントと C ABI サイズ検証テスト（`openvr_abi_struct_sizes_match_c_spec`）を維持する。
 - **公開 API 後方互換と診断ログ保護**: `OverlayConfig` 等へフィールドを追加する際は必ず `#[serde(default)]` を付与し、`OverlayRuntimeStatus` は `Eq` derive を維持する（`f32` は `OverlayDiagnostics` へ分離）。診断ログ（`.log` / `.jsonl`）は `..`・NUL・UNC・シンボリックリンクを拒否し、10MB ローテーション時は先頭ヘッダ検査で無関係ファイルの破壊を防ぐ。
-- **同梱フォント・feature 互換・リリース補助**: 同梱 WOFF2 は `bunx -p wawoff2 woff2_compress.js` で生成する。`default`・`--no-default-features`・`--all-features`・`osc-relay` 単体の全構成で動作を維持する。ライブラリクレートのため `Cargo.lock` は `.gitignore` 対象とし、履歴・リリース更新は `toolkit-dev.config.json` ＋ `bunx @ankred/toolkit-dev@latest` で行う。
+- **同梱フォント・feature 互換・リリース補助**: 同梱 WOFF2 は `bunx -p wawoff2 woff2_compress.js` で生成する。`default`・`--no-default-features`・`--all-features` の全構成で動作を維持する。ライブラリクレートのため `Cargo.lock` は `.gitignore` 対象とし、履歴・リリース更新は `toolkit-dev.config.json` ＋ `bunx @ankred/toolkit-dev@latest` で行う。
 
 ## 4. 検証コマンド
 
@@ -35,4 +34,4 @@
 
 - フォーマット確認: `cargo fmt --check`
 - Lint 検証: `cargo clippy --all-targets -- -D warnings` / `cargo clippy --all-targets --all-features -- -D warnings`
-- テスト: `cargo test` / `cargo test --all-features` / `cargo test --no-default-features` / `cargo test --no-default-features --features osc-relay`
+- テスト: `cargo test` / `cargo test --all-features` / `cargo test --no-default-features`

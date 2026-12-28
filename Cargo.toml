@@ -1,6 +1,6 @@
 [package]
 name = "toolkit-vr"
-version = "2.2.1"
+version = "2.2.2-pre.1"
 edition = "2024"
 rust-version = "1.90"
 authors = ["ANKRED"]
@@ -20,18 +20,14 @@ include = [
 [features]
 default = ["bundled-font"]
 bundled-font = []
-osc-relay = ["dep:rosc", "dep:tokio", "dep:getrandom"]
 
 [dependencies]
 fontdue = "0.9"
-getrandom = { version = "0.2", optional = true }
 libloading = "0.8"
 png = "0.17"
-rosc = { version = "0.11", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["net", "sync", "time", "rt", "macros"], optional = true }
 wuff = "0.2"
 
 [lints.rust]
@@ -40,11 +36,13 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-unwrap_used = "deny"
-expect_used = "deny"
 dbg_macro = "deny"
+expect_used = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "deny"
+cognitive_complexity = "warn"
+undocumented_unsafe_blocks = "warn"
 # 2D ラスタ描画・3D 座標変換クレートの数値キャストおよび設定構造体特性に伴う過剰警告を抑制
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"

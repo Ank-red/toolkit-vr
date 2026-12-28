@@ -108,6 +108,7 @@ fn try_connect_via_openvr_api(
     // SAFETY: 動的ライブラリをロードし OpenVR C-API シンボルを解決する。
     let lib = unsafe { load_dynamic_library(path) }?;
 
+    // SAFETY: ロード済み OpenVR 動的ライブラリ（セッション終了まで `_lib` として保持）から公式 C ABI 関数シンボルを解決する。
     let (init_fn, shutdown_fn, get_iface_fn) = unsafe {
         let init_sym = lib
             .get::<VrInitInternalFn>(b"VR_InitInternal\0")
@@ -180,6 +181,7 @@ fn try_connect_via_vrclient(
     // SAFETY: SteamVR ランタイムの vrclient ライブラリをロードしファクトリを取得する。
     let lib = unsafe { load_dynamic_library(path) }?;
 
+    // SAFETY: ロード済み vrclient 動的ライブラリ（セッション終了まで `_lib` として保持）から `VRClientCoreFactory` シンボルを解決する。
     let factory_fn: VrClientCoreFactoryFn = unsafe {
         let sym = lib
             .get::<VrClientCoreFactoryFn>(b"VRClientCoreFactory\0")
