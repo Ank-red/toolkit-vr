@@ -15,7 +15,6 @@ pub mod manager;
 pub mod math;
 pub mod renderer;
 pub mod types;
-pub mod updater;
 
 pub use backend::{
     NullBackend, OverlayBackend, OverlaySlot, TrackingSnapshot,
@@ -24,7 +23,10 @@ pub use backend::{
 };
 pub use error::OverlayError;
 pub use manager::{VrOverlayHandle, VrOverlayManager};
-pub use renderer::{PANEL_HEIGHT, PANEL_WIDTH, has_bundled_font, recommended_minimap_size};
+pub use renderer::{
+    PANEL_HEIGHT, PANEL_WIDTH, has_bundled_font, recommended_minimap_size,
+    recommended_minimap_size_with_badges,
+};
 pub use types::{
     AppIdentity, BadgeTone, ButtonStyle, CoexistenceMode, ColorRgba, CustomOffset, HandSide,
     HeadLockedConfig, HudInfoPosition, MINIMAP_RAW_HEADER_BYTES, MountPreset, OverlayButton,
@@ -34,4 +36,4 @@ pub use types::{
 };
 
 #[cfg(test)]
-mod op25_tests;
+mod passive_and_ui_config_tests;

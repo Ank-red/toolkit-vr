@@ -19,7 +19,7 @@
 - `src/coordinator.rs`: `%LOCALAPPDATA%/toolkit-vr/peers/` を介した複数アプリ間の競合検知とタブ／スタック切替調停
 - `src/renderer/`: 512×640 パネル＆視界固定 HUD 描画・`wuff` + `fontdue` フォント描画・2D RGBA キャンバス
 - `src/manager/`: バックグラウンドワーカー・メールボックス・視界固定 HUD 制御・診断ログ出力保護
-- `src/types*.rs` / `src/error.rs`: 公開データ型と `thiserror` ベースエラー型
+- `src/types/` / `src/error.rs`: 公開データ型と `thiserror` ベースエラー型
 
 ## 3. リポジトリ固有の境界制約
 

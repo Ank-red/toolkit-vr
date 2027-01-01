@@ -203,6 +203,20 @@ impl Default for OverlayConfig {
 }
 
 impl OverlayConfig {
+    /// ホスト専用項目を保持したまま、全 UI 設定フィールドを安全範囲へクランプしたコピーを返す。
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        self.clone().into_sanitized()
+    }
+
+    /// 所有権を受け取り、ホスト専用項目を保持したまま全 UI 設定フィールドを安全範囲へクランプして返す。
+    #[must_use]
+    pub fn into_sanitized(mut self) -> Self {
+        let ui = self.to_ui_config();
+        self.apply_ui_config(ui);
+        self
+    }
+
     /// IPC 境界の [`OverlayUiConfig`] をサニタイズし、既定のホスト専用設定と合成して生成する。
     pub fn from_ui_config(ui: OverlayUiConfig) -> Self {
         let mut config = Self::default();

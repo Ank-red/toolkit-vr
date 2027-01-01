@@ -68,7 +68,9 @@ impl VrOverlayHandle {
     ///
     /// 非ブロッキングの最新 1 フレーム上書きメールボックスへ格納し即リターンする。
     pub fn update_config(&self, config: OverlayConfig) -> Result<(), OverlayError> {
-        self.mailbox.send_config(config).map(|_| ())
+        self.mailbox
+            .send_config(config.into_sanitized())
+            .map(|_| ())
     }
 
     /// 同一手上のアクティブアプリを指定 ID へ切り替える。
@@ -170,6 +172,7 @@ impl VrOverlayManager {
         B: OverlayBackend + 'static,
         F: Fn(OverlayEvent) + Send + 'static,
     {
+        let config = config.into_sanitized();
         let coordinator = PeerCoordinator::new(identity.clone(), config.peer_dir.as_deref())?;
         let initial_status = OverlayRuntimeStatus {
             running: true,
